@@ -118,7 +118,8 @@ xfx::BridgeCompletion update_feedback(const xfx::UpdateInfo& info) {
     case xfx::UpdateInfo::Failed:
         if (info.failure == xfx::UpdateInfo::DownloadFailure)
             return {false, 0, "update_error", "更新包未能下载或通过验证：" + info.message + "。可重试下载；现有插件未改变"};
-        return {false, 0, "update_error", "检查更新失败：" + info.message + "。可重试检查；这不代表已是最新"};
+        return {false, 0, "update_error", "检查更新失败：" + info.message +
+            "。可重试；也可点左上角 GitHub 图标手动下载新版"};
     default:
         return {false, 0, "update_error", "未能启动检查更新，请重试"};
     }

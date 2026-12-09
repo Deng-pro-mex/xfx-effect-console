@@ -124,6 +124,11 @@ constexpr int kCaptureId = 1020;
 constexpr int kGalleryId = 1021;
 constexpr int kDictionaryId = 1022;
 constexpr int kPreferencesId = 1023;
+// Opens the public release page so a user whose automatic check failed can update by hand.
+constexpr int kGitHubId = 1045;
+// Public release page for manual updates. Kept in the plugin, not the update client: the
+// test build stubs the updater out entirely and would fail to link a symbol declared there.
+constexpr char kReleasePageUrl[] = "https://github.com/Deng-pro-mex/xfx-effect-console/releases/latest";
 constexpr int kGalleryListId = 1024;
 constexpr int kPreviewId = 1025;
 constexpr int kSaveCaptureId = 1026;
@@ -139,7 +144,7 @@ constexpr int kCaptureLocationLabelId = 1036;
 constexpr int kFullResolutionId = 1037;
 constexpr int kThumbnailCacheClearId = 1038;
 constexpr int kUpdateId = 1039;
-constexpr char kProductVersion[] = "1.5.74";
+constexpr char kProductVersion[] = "1.5.75";
 constexpr int kLayerStyleFirstId = 1100;
 constexpr int kLayerStyleRowHeight = 36;
 constexpr int kSlotRowHeight = 44;
@@ -789,6 +794,7 @@ struct PluginState {
     HWND gallery = nullptr;
     HWND dictionary = nullptr;
     HWND preferences = nullptr;
+    HWND github_button = nullptr;
     HWND gallery_window = nullptr;
     HWND gallery_list = nullptr;
     HWND gallery_status = nullptr;
@@ -1759,6 +1765,9 @@ void queue_native_snapshot();
 xfx::BridgeCompletion prepare_current_snapshot(fs::path& target);
 xfx::BridgeCompletion render_current_snapshot(const fs::path& target);
 void refresh_update_ui();
+// Opens the public release page: the manual path for machines where the automatic
+// check cannot reach GitHub.
+void open_release_page();
 void tick_updates();
 xfx::BridgeCompletion perform_update(bool check_only = false);
 void clear_result_data();
@@ -1956,7 +1965,7 @@ template<typename Callback> LRESULT guarded_callback(Callback action) {
 
 struct ToolbarLayout {
     RECT search_surface{}, search_edit{}, filter{};
-    RECT buttons[2]{};
+    RECT buttons[3]{};
 };
 
 int search_line_height(HWND hwnd) {
@@ -1985,7 +1994,9 @@ ToolbarLayout toolbar_layout(HWND hwnd) {
     const int button_size = kToolbarButtonSize;
     const int button_gap = kToolbarGap;
     const int right_margin = 8;
-    const int tools_left = width - (button_size * 2 + button_gap + right_margin);
+    constexpr int kToolbarButtons = 3;
+    const int tools_left = width - (button_size * kToolbarButtons +
+        button_gap * (kToolbarButtons - 1) + right_margin);
     // Keep the toolbar rectangles ordered even if the host restores a window
     // below the normal minimum during a DPI switch or a saved-position replay.
     // An inverted search rect makes the EDIT child collapse and leaves only a
@@ -2005,7 +2016,7 @@ ToolbarLayout toolbar_layout(HWND hwnd) {
     const int edit_right = (std::max)(px(35), px(search_surface_right - 4));
     result.search_edit = {px(34), line_top, edit_right, line_top + bounded_line_height};
     result.filter = rect(filter_left, center_y - 18, filter_left + 64, center_y + 18);
-    for (int index = 0; index < 2; ++index) {
+    for (int index = 0; index < 3; ++index) {
         const int left = tools_left + index * (button_size + button_gap);
         result.buttons[index] = rect(left, center_y - button_size / 2,
             left + button_size, center_y + button_size / 2);
@@ -5046,8 +5057,9 @@ void layout_controls(HWND hwnd) {
         InvalidateRect(hwnd,&toolbar_bounds.search_surface,FALSE);
         InvalidateRect(g_state->search,nullptr,FALSE);
     }
-    place(g_state->capture, toolbar_bounds.buttons[0]);
-    place(g_state->preferences, toolbar_bounds.buttons[1]);
+    place(g_state->github_button, toolbar_bounds.buttons[0]);
+    place(g_state->capture, toolbar_bounds.buttons[1]);
+    place(g_state->preferences, toolbar_bounds.buttons[2]);
     const int footer = g_state->settings_visible ? 56
                                                  : height - 22 - g_state->settings_extent;
     const int styles_top = footer - kLayerStyleRowHeight;
@@ -5252,7 +5264,21 @@ void draw_toolbar_icon(HDC dc,const RECT& rect,int id) {
         path.AddArc(x+w-radius*2,y+h-radius*2,radius*2,radius*2,0,90);
         path.AddArc(x,y+h-radius*2,radius*2,radius*2,90,90);path.CloseFigure();g.DrawPath(&pen,&path);
     };
-    if(id==kCaptureId) {
+    if(id==kGitHubId) {
+        // Octocat silhouette: a round body, two pronounced ears and the little tail. It is
+        // filled rather than stroked so it still reads as the GitHub mark at 18px next to
+        // the outlined camera and gear.
+        Gdiplus::SolidBrush mark(vector_color(ink));
+        g.FillEllipse(&mark,-7.6f,-6.2f,15.2f,14.4f);
+        Gdiplus::PointF ears[3];
+        ears[0]={-7.4f,-4.6f}; ears[1]={-6.2f,-10.4f}; ears[2]={-2.4f,-7.0f};
+        g.FillPolygon(&mark,ears,3);
+        ears[0]={7.4f,-4.6f}; ears[1]={6.2f,-10.4f}; ears[2]={2.4f,-7.0f};
+        g.FillPolygon(&mark,ears,3);
+        Gdiplus::Pen tail(vector_color(ink),1.8f);
+        tail.SetStartCap(Gdiplus::LineCapRound);tail.SetEndCap(Gdiplus::LineCapRound);
+        g.DrawLine(&tail,5.0f,0.8f,7.8f,3.4f);
+    } else if(id==kCaptureId) {
         rounded(-8,-4,16,12,2);
         g.DrawLine(&pen,-4.0f,-4.0f,-3.0f,-7.0f);g.DrawLine(&pen,-3.0f,-7.0f,3.0f,-7.0f);g.DrawLine(&pen,3.0f,-7.0f,4.0f,-4.0f);
         g.DrawEllipse(&pen,-3.0f,-1.0f,6.0f,6.0f);
@@ -5980,6 +6006,22 @@ bool ensure_settings_controls(HWND hwnd) {
     }
 }
 
+void open_release_page() {
+    // ShellExecuteW hands the URL to the user's browser. Nothing is written or installed, so
+    // a failure is reported in the status line instead of a modal dialog.
+    const auto url = utf8_to_wide(kReleasePageUrl);
+    const auto result = reinterpret_cast<INT_PTR>(
+        ShellExecuteW(g_state ? g_state->window : nullptr, L"open", url.c_str(),
+                      nullptr, nullptr, SW_SHOWNORMAL));
+    if (result <= 32) {
+        set_status(L"无法打开浏览器，请手动访问 " + url);
+        update_trace("release-page-open failed code=" + std::to_string(result), true);
+        return;
+    }
+    set_status(L"已在浏览器打开下载页；下载新版安装包后运行即可更新", true);
+    update_trace("release-page-open ok");
+}
+
 LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) {
 #ifdef XFX_CONSOLE_TEST
     TestPhase profile_phase(message==WM_PAINT?"window-paint":message==WM_SIZE?"window-size":message==WM_DRAWITEM?"owner-draw":message==WM_COMMAND?"window-command":message==WM_CREATE?"window-create":message==WM_DESTROY?"window-destroy":message==WM_CLOSE?"window-close":message==WM_NCDESTROY?"window-ncdestroy":message==WM_NCCREATE?"window-nccreate":message==WM_SETFOCUS?"window-focus":message==WM_NCACTIVATE?"window-ncactivate":message==WM_ACTIVATE?"window-activate":message==WM_WINDOWPOSCHANGED?"window-position":message==WM_SHOWWINDOW?"window-show":"window-other");
@@ -6177,6 +6219,8 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpar
         }
         // Settings-only HWNDs are intentionally absent on the homepage. The first
         // settings command pays for the entire ensure + sync + first painted frame.
+        create_control(hwnd, &g_state->github_button, L"BUTTON", L"GitHub",
+                       WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, kGitHubId);
         create_control(hwnd, &g_state->capture, L"BUTTON", L"合成快照", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, kCaptureId);
         create_control(hwnd, &g_state->preferences, L"BUTTON", L"设置", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, kPreferencesId);
         SetWindowSubclass(g_state->filter, combo_face_proc, 0xB005, 0);
@@ -6241,10 +6285,12 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpar
         // so a single missing entry would silently shift every later tip onto the wrong
         // control - which is exactly what happened when the shortcut capture box was
         // replaced by a dropdown.
-        const HWND tools[] = {g_state->search, g_state->filter, g_state->capture, g_state->preferences};
+        const HWND tools[] = {g_state->search, g_state->filter, g_state->github_button,
+                              g_state->capture, g_state->preferences};
         const wchar_t* tips[] = {
             L"搜索效果、预设：中文、拼音、首字母、英文，也可输入 matchName",
             L"筛选全部、效果、预设、收藏或最近",
+            L"在 GitHub 打开下载页，手动下载新版安装包",
             L"保存当前合成快照",
             L"展开或收起设置"
         };
@@ -6675,7 +6721,7 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpar
         }
         if (draw->CtlType == ODT_BUTTON) {
             const auto paint_button = [](const DRAWITEMSTRUCT& item) {
-                const bool icon = item.CtlID == kCaptureId ||
+                const bool icon = item.CtlID == kCaptureId || item.CtlID == kGitHubId ||
                     item.CtlID == kPreferencesId;
                 if (!icon) { paint_text_button(item); return; }
                 paint_button_surface(item);
@@ -6705,6 +6751,10 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpar
             // WM_COMMAND is not an AE callback context, even on its UI thread.
             // Query/render only after the host dispatches a fresh IdleHook.
             queue_native_snapshot();
+            return 0;
+        }
+        if (LOWORD(wparam) == kGitHubId) {
+            open_release_page();
             return 0;
         }
         if (LOWORD(wparam) == kUpdateId) {

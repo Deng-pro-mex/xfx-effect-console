@@ -216,8 +216,18 @@ Response open_response(const std::string& input) {
     constexpr wchar_t kRequestHeaders[] =
         L"Accept: application/vnd.github+json\r\nAccept-Encoding: identity\r\n"
         L"X-GitHub-Api-Version: 2022-11-28\r\n";
-    win(WinHttpSendRequest(h->request, kRequestHeaders,
-        static_cast<DWORD>((std::size(kRequestHeaders) - 1) * sizeof(wchar_t)), WINHTTP_NO_REQUEST_DATA, 0, 0, 0) != FALSE, "Update request failed");
+    // WinHttpSendRequest counts dwHeadersLength in TCHARs, NOT bytes. Multiplying by
+    // sizeof(wchar_t) doubled the length and WinHTTP rejected every request with
+    // ERROR_INVALID_PARAMETER (87), which reached the user as "Update request failed".
+    // Measured on a live host: bytes -> 87, characters -> the request completes.
+    if (!WinHttpSendRequest(h->request, kRequestHeaders,
+            static_cast<DWORD>(std::size(kRequestHeaders) - 1),
+            WINHTTP_NO_REQUEST_DATA, 0, 0, 0)) {
+        // The WinHTTP error table is separate from the system one, so name the code: an
+        // opaque "request failed" leaves the user nothing to act on.
+        const DWORD code = GetLastError();
+        throw std::runtime_error("Update request failed (WinHTTP " + std::to_string(code) + ")");
+    }
     win(WinHttpReceiveResponse(h->request, nullptr) != FALSE, "Update response failed");
     if (!header(h->request, WINHTTP_QUERY_CONTENT_ENCODING).empty()) fail("Encoded HTTP response refused");
     DWORD status = 0, size = sizeof(status);

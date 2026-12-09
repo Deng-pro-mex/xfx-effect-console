@@ -4050,15 +4050,18 @@ else if (check == L"--popup-round") {
     {
         const RECT search = child_rect_in_parent(g_state->window, g_state->search);
         const RECT filter = child_rect_in_parent(g_state->window, g_state->filter);
+        const RECT github = child_rect_in_parent(g_state->window, g_state->github_button);
         const RECT capture = child_rect_in_parent(g_state->window, g_state->capture);
         assert(!IsWindow(GetDlgItem(g_state->window, 1015)));
         const RECT preferences = child_rect_in_parent(g_state->window, g_state->preferences);
         RECT client{}; GetClientRect(g_state->window, &client);
         assert(filter.top == 10 && filter.bottom - filter.top == 36);
-        assert(capture.top == filter.top && capture.bottom == filter.bottom);
-        assert(preferences.top == filter.top && preferences.bottom == filter.bottom);
+        // Three icon buttons now share the right end: GitHub, camera, settings.
+        for (const RECT* button : {&github, &capture, &preferences})
+            assert(button->top == filter.top && button->bottom == filter.bottom);
         assert(filter.left - search.right == 8);
-        assert(capture.left - filter.right == 4);
+        assert(github.left - filter.right == 4);
+        assert(capture.left - github.right == 4);
         assert(preferences.left - capture.right == 4);
         const auto metrics = input_font_metrics(g_state->search);
         assert(search.bottom - search.top == metrics.tmHeight);
