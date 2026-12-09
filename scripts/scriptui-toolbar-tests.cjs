@@ -6,7 +6,7 @@ const source = fs.readFileSync(path.join(__dirname, '../installer/XFX 中文控�
     .replace(/^\uFEFF/, '').replace(/^#target[^\r\n]*/gm, '');
 let checks = 0;
 function fixture(options = {}) {
-    const calls = [], objects = [], tasks = new Map(), motionTasks = new Map(), toastTasks = new Map(), appearanceTasks = new Map(), cancelled = [], alerts = [];
+    const calls = [], objects = [], references = [], tasks = new Map(), motionTasks = new Map(), toastTasks = new Map(), appearanceTasks = new Map(), cancelled = [], alerts = [];
     let serial = 0, unloaded = 0;
     function installBounds(item, initial) {
         let bounds;
@@ -60,6 +60,7 @@ function fixture(options = {}) {
         get parent(){return folder(bits.join('/'));}}; }
     const fakeDate = function(){this.getTime=()=>options.time || 0;};
     function ExternalObject(library) {
+        references.push(this); this.releases=0;
         this.version = options.version === undefined ? 10003 : options.version;
         this.execute = function(command, argument) {
             calls.push({command, argument, library});
@@ -71,11 +72,11 @@ function fixture(options = {}) {
             if (command === 'appearance') return options.appearanceReply || (options.lightTheme ?
                 'XFX1\tTHEME\tlight\tEBEBEB\t505050\t0066B8\tCFCFCF' : 'XFX1\tTHEME\tdark\t2B2B2B\tC8C8C8\t005CAA\t5A5A5A');
             if (command === 'requeststatus') return options.pending ? `XFX1\tPENDING\t${argument}` :
-                (options.failure ? `XFX1\tERROR\t${argument}\thost_error\t没有活动合成` : `XFX1\tOK\t${argument}\t1\t已完成`);
+                (options.failure ? `XFX1\tERROR\t${argument}\thost_error\t没有活动合成` : `XFX1\tOK\t${argument}\t${calls.some(call=>call.command==='logo')?0:1}\t已完成`);
             if (command === 'cancel') return `XFX1\tERROR\t${argument}\tcancelled\t已取消`;
             return options.invalidReply || 'XFX1\tQUEUED\t7';
         };
-        this.unload = ()=>{unloaded++;};
+        this.unload = ()=>{++this.releases;assert.equal(this.releases,1,'an owned reference must release only once');unloaded++;};
     }
     const context={Panel,Window,File,Folder:{startup:folder('C:/Adobe/Support Files')},ExternalObject,
         app:{scheduleTask(script,delay,repeat){if(options.scheduleFail)return 0; const id=++serial; const target=script.includes('.animate(')?motionTasks:script.includes('.dismiss(')?toastTasks:script.includes('.appearance(')?appearanceTasks:tasks;
@@ -92,7 +93,8 @@ function fixture(options = {}) {
         tasks.delete(entry[0]); vm.runInContext(entry[1].script,context);
     }
     function runMotion() {const entry=motionTasks.entries().next().value; assert(entry);motionTasks.delete(entry[0]);vm.runInContext(entry[1].script,context);}
-    return {context, panel, calls, objects, tasks,motionTasks,toastTasks,appearanceTasks,cancelled,alerts,runTask,runMotion,
+    function runAppearance() {const entry=appearanceTasks.entries().next().value; assert(entry);appearanceTasks.delete(entry[0]);vm.runInContext(entry[1].script,context);}
+    return {context, panel, calls, objects, references, tasks,motionTasks,toastTasks,appearanceTasks,cancelled,alerts,runTask,runMotion,runAppearance,
         get unloaded(){return unloaded;},
         button(tooltip){return objects.find(item=>item.helpTip===tooltip);}};
 }
@@ -155,7 +157,7 @@ test('palette and docked Panel have four compact actions without a gallery entry
         }
         assert.equal(f.objects.filter(item=>item.shown).length,docked?0:1);
         assert(f.calls[0].library.includes('中文路径/Support Files/Plug-ins/XFXNativeConsole.aex'));
-        assert.equal(f.unloaded,f.calls.length);
+        assert.equal(f.references.length,1); assert.equal(f.unloaded,0,'live panel retains its own bridge reference');
     }
 });
 test('strict AE Bounds cannot interrupt palette initialization before its first refresh', ()=>{
@@ -233,7 +235,7 @@ test('each button submits a finite command and only completion restores buttons'
         assert.equal(f.button(tooltip).enabled,true);
         assert.equal(f.tasks.size,0);
         assert.equal(f.alerts.length,0);
-        assert.equal(f.unloaded,f.calls.length);
+        assert.equal(f.references.length,1); assert.equal(f.unloaded,0);
     }
 });
 test('pending results keep polling and host errors show the actual Chinese message',()=>{
@@ -253,7 +255,7 @@ test('missing, incompatible and uninitialized native plugin cannot enable action
 });
 test('unloading is guaranteed on invocation errors and invalid protocol never schedules',()=>{
     const thrown=fixture({throwOn:'screenshot'}); thrown.button('保存当前合成快照').onClick();
-    assert.equal(thrown.unloaded,thrown.calls.length); assert.equal(thrown.tasks.size,0); assert(thrown.alerts.length);
+    assert.equal(thrown.references.length,1); assert.equal(thrown.unloaded,1); assert.equal(thrown.tasks.size,0); assert(thrown.alerts.length);
     const bad=fixture({invalidReply:'XFX1\tQUEUED\tnot-a-number'}); bad.button('保存当前合成快照').onClick();
     assert.equal(bad.tasks.size,0); assert(bad.alerts.length);
 });
@@ -262,7 +264,7 @@ test('closing a palette cancels a queued native action and its scheduled poll',(
     const palette=f.objects.find(item=>item.kind==='palette'); palette.close();
     assert.equal(f.calls.at(-1).command,'cancel'); assert.equal(f.calls.at(-1).argument,7);
     assert.equal(f.tasks.size,0); assert.equal(f.cancelled.length,3);
-    assert.equal(f.unloaded,f.calls.length);
+    assert.equal(f.references.length,1); assert.equal(f.unloaded,1,'close releases the retained reference');
 });
 test('failed scheduling cancels the native request and restores controls',()=>{
     const f=fixture({scheduleFail:true}); f.button('保存当前合成快照').onClick();
@@ -281,7 +283,10 @@ test('polling and rescheduling errors cancel the accepted request before restori
         assert.equal(f.tasks.size,0);
         assert.equal(f.button('保存当前合成快照').enabled,true);
         assert(f.alerts.length);
-        assert.equal(f.unloaded,f.calls.length);
+        assert.equal(f.unloaded,failure==='requeststatus'?1:0);
+        assert.equal(f.references.length,failure==='requeststatus'?2:1);
+        f.objects.find(item=>item.kind==='palette').close();
+        assert.equal(f.unloaded,f.references.length,'failed reference and replacement both release exactly once');
     }
 });
 test('destroyed controls cannot leak a poll exception or a registered client',()=>{
@@ -327,11 +332,12 @@ test('native appearance colors paint the toolbar without adding tasks or host ac
         camera.onDraw({});
         assert(camera.graphics.pens.some(c=>JSON.stringify(c)===JSON.stringify([80/255,80/255,80/255,1])));
         assert(camera.graphics.brushes.length>0);
-        options.lightTheme=false; options.time=1001; camera.onDraw({});
+        options.lightTheme=false; options.time=2001; f.runAppearance();
+        const beforeDraw=f.calls.length; camera.onDraw({}); assert.equal(f.calls.length,beforeDraw,'drawing uses the cached palette');
         assert(camera.graphics.pens.some(c=>JSON.stringify(c)===JSON.stringify([200/255,200/255,200/255,1])));
         assert.equal(f.tasks.size,0);
         assert(f.calls.every(call=>call.command==='requeststatus' || call.command==='appearance' || call.command==='motion' || call.command==='updateinfo'));
-        assert.equal(f.unloaded,f.calls.length);
+        assert.equal(f.references.length,1); assert.equal(f.unloaded,0);
     }
 });
 test('an old native version or malformed appearance cannot enable the toolbar',()=>{
@@ -341,14 +347,15 @@ test('an old native version or malformed appearance cannot enable the toolbar',(
         assert(f.objects.filter(item=>item.kind==='iconbutton').every(item=>!item.enabled));
     }
 });
-test('appearance repaint failures are throttled and retain the last valid palette',()=>{
+test('idle appearance failures retain last palette and repaint never retries the bridge',()=>{
     for (const parentOnly of [false,true]) {
         const options={lightTheme:true,time:0}; const f=fixture(options);
-        options.time=1001; options.throwOn='appearance';
+        options.time=2001; options.throwOn='appearance';
         const before=f.calls.filter(call=>call.command==='appearance').length;
         const camera=parentOnly ? f.objects.find(item=>item.kind==='palette') : f.button('保存当前合成快照');
-        camera.onDraw({}); camera.onDraw({});
+        f.runAppearance(); camera.onDraw({}); camera.onDraw({});
         assert.equal(f.calls.filter(call=>call.command==='appearance').length-before,1);
+        assert.equal(f.unloaded,1); assert.equal(f.references.length,1,'failed tick does not immediately reconnect');
         assert(camera.graphics.pens.some(c=>JSON.stringify(c)===JSON.stringify([80/255,80/255,80/255,1])));
         assert.equal(f.alerts.length,0); assert.equal(f.tasks.size,0);
     }
@@ -393,8 +400,8 @@ test('reduced motion retains task text while suppressing ripples',()=>{
 });
 test('idle appearance changes repaint without submitting a host operation',()=>{
     const options={time:0,lightTheme:true};const f=fixture(options);const parent=f.objects.find(x=>x.kind==='palette');
-    assert.equal(f.appearanceTasks.size,1);options.time=501;options.lightTheme=false;
-    const tick=f.appearanceTasks.entries().next().value;f.appearanceTasks.delete(tick[0]);vm.runInContext(tick[1].script,f.context);
+    assert.equal(f.appearanceTasks.size,1); assert.equal(f.appearanceTasks.values().next().value.delay,2000);
+    options.time=2001;options.lightTheme=false;f.runAppearance();
     assert(f.calls.every(x=>['motion','appearance','requeststatus','updateinfo'].includes(x.command)));
     assert.equal(f.appearanceTasks.size,1);assert(parent.graphics.brushes.length>0);
     parent.close();assert.equal(f.appearanceTasks.size,0);

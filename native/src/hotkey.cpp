@@ -108,7 +108,8 @@ bool GlobalHotkey::register_hotkey(HWND window, int id, const std::wstring& text
     const UINT previous_virtual_key = virtual_key_;
     if (previous_window && previous_id) UnregisterHotKey(previous_window, previous_id);
 
-    if (!RegisterHotKey(window, id, spec.modifiers, spec.virtual_key)) {
+    if (!RegisterHotKey(window, id, spec.modifiers | MOD_NOREPEAT, spec.virtual_key)) {
+        const DWORD error=GetLastError();
         if (previous_window && previous_id && RegisterHotKey(
                 previous_window, previous_id, previous_modifiers, previous_virtual_key)) {
             window_ = previous_window;
@@ -121,11 +122,12 @@ bool GlobalHotkey::register_hotkey(HWND window, int id, const std::wstring& text
             modifiers_ = 0;
             virtual_key_ = 0;
         }
+        SetLastError(error);
         return false;
     }
     window_ = window;
     id_ = id;
-    modifiers_ = spec.modifiers;
+    modifiers_ = spec.modifiers | MOD_NOREPEAT;
     virtual_key_ = spec.virtual_key;
     return true;
 }

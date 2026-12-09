@@ -52,22 +52,31 @@ static void check_home_layout_restored() {
     // The second, always-on strip is the one that must be visible on the home page; the
     // first strip only appears together with search results.
     for(HWND button:g_state->slot_row_buttons)assert(IsWindow(button));
-    for(HWND button:g_state->slot_buttons)assert(IsWindow(button));
+    for(size_t index=0;index<g_state->slot_buttons.size();++index) {
+        const HWND button=g_state->slot_buttons[index];
+        if(!g_state->primary_slots_initialized) {
+            assert(button==nullptr && GetDlgItem(g_state->window,kSlotFirstId+static_cast<int>(index))==nullptr);
+        } else {
+            // This helper is also called after searching in the full suite.
+            assert(IsWindow(button) && !IsWindowVisible(button));
+        }
+    }
+    // Preserve the original real-button existence assertion after the first
+    // non-home ensure, then verify returning home hides rather than loses it.
+    SetWindowTextW(g_state->search,L"gaussian");populate_results();pump();
+    assert(g_state->primary_slots_initialized);
+    for(HWND button:g_state->slot_buttons)assert(IsWindow(button) && IsWindowVisible(button));
+    SetWindowTextW(g_state->search,L"");populate_results();pump();
+    for(HWND button:g_state->slot_buttons)assert(IsWindow(button) && !IsWindowVisible(button));
+    assert(shortcut_list_mode() && SendMessageW(g_state->results,LB_GETCOUNT,0,0)==9);
     for(int id:{1120,1140,1150,1151,1152,1153})assert(!IsWindow(GetDlgItem(g_state->window,id)));
     const auto search=toolbar_layout(g_state->window).search_surface;
     assert(search.right<child_rect_in_parent(g_state->window,g_state->filter).left);
     assert(child_rect_in_parent(g_state->window,g_state->results).top==ui_px(56));
     for(HWND button:g_state->layer_style_buttons)assert(IsWindowVisible(button));
-    HMENU menu=CreatePopupMenu();xfx::MenuActionRows rows;append_slot_menu(menu,true,&rows);
-    assert(GetMenuItemCount(menu)==9 && rows.size()==9);
-    for(size_t slot=0;slot<rows.size();++slot){
-        assert(!GetSubMenu(menu,static_cast<int>(slot)) && rows[slot].position==slot);
-        assert(rows[slot].actions[0].command==10+slot && rows[slot].actions[0].enabled);
-        assert(rows[slot].actions[1].command==30+slot && rows[slot].actions[2].command==50+slot);
-        assert(rows[slot].actions[1].enabled==!settings.slots[slot].empty());
-        assert(rows[slot].actions[2].enabled==!settings.slots[slot].empty());
-    }
-    DestroyMenu(menu);
+    // Slot actions belong to each strip cell; the removed global nine-grid/menu
+    // entry must not be recreated just to keep the old menu fixture passing.
+    assert(!IsWindow(GetDlgItem(g_state->window,1015)));
     assert(g_state->settings.slots==settings.slots && g_state->settings.slot_labels==settings.slot_labels);
-    std::cout<<"PASS 1.0.22 homepage, compact named slot strip, filter combo and style row unchanged; nine leaf menu rows with only three inline actions; no settings migration\n";
+    std::cout<<"PASS homepage, compact named slot strips, filter combo and style row unchanged; no global grid entry or settings migration\n";
 }

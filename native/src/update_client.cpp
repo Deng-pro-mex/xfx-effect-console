@@ -285,16 +285,22 @@ std::string latest_release_tag(const std::atomic<bool>& stop) {
     return tail;
 }
 
-// Primary discovery path: ask github.com for the newest release tag. This costs no API
-// quota, so it keeps working when the REST API is rate limited.
-Candidate choose_from_web(const std::string& current, const std::atomic<bool>& stop) {
+bool product_tag(const std::string& tag) {
+    return tag.rfind("effect-console-", 0) == 0 || tag.rfind("xfx-native-console-", 0) == 0;
+}
+
+// Primary discovery for unambiguous product tags; consumes no REST quota.
+// nullopt means the repository-wide latest tag could not answer for this product.
+std::optional<Candidate> choose_from_web(const std::string& current, const std::atomic<bool>& stop) {
     const auto installed = version(current);
     // Follow the redirect from /releases/latest to /releases/tag/<tag>. Reading the tag
     // from the Location header needs no HTML parsing and no API request.
     const std::string tag = latest_release_tag(stop);
     auto discovered = tag_version(tag);
-    if (!discovered) fail("Latest release tag is not a product version");
-    if (version(*discovered) <= installed) return {};
+    // A generic tag on the shared repo is not proof that this product is current.
+    // Check the release list for those tags, which can inspect actual product assets.
+    if (!discovered || !product_tag(tag)) return std::nullopt;
+    if (version(*discovered) <= installed) return Candidate{};
     Candidate result;
     result.version = *discovered;
     const std::string expected = "EffectConsoleInstaller-" + result.version + ".exe";
@@ -329,7 +335,7 @@ Candidate choose(const std::string& raw, const std::string& current, const std::
         auto tag = item.at("tag_name").string(); auto v = tag_version(tag); if (!v) continue;
         if (item.at("draft").flag() || item.at("prerelease").flag()) continue;
         // A generic version tag may be another product in the shared repository.
-        if (tag.rfind("effect-console-", 0) != 0 && tag.rfind("xfx-native-console-", 0) != 0) {
+        if (!product_tag(tag)) {
             const auto& assets = item.at("assets");
             if (assets.kind != Json::Array) fail("Invalid release assets");
             const auto expected = "EffectConsoleInstaller-" + *v + ".exe";
@@ -472,7 +478,8 @@ struct Cache {
 // github.com (that path has no size metadata). Only the SHA256 is compared then.
 std::string file_hash(HANDLE h, uint64_t expected) {
     LARGE_INTEGER size{}; win(GetFileSizeEx(h, &size) != FALSE, "Cannot inspect cached installer size"); if (size.QuadPart < 0) fail("Cached installer has an invalid size");
-    if (expected && static_cast<uint64_t>(size.QuadPart) != expected) fail("Cached installer size mismatch");
+    const auto actual = static_cast<uint64_t>(size.QuadPart);
+    if (!actual || actual > installer_limit || (expected && actual != expected)) fail("Cached installer size mismatch");
     Hash hash; std::vector<char> data(65536, 0);
     for (;;) { DWORD n = 0; win(ReadFile(h, data.data(), static_cast<DWORD>(data.size()), &n, nullptr) != FALSE, "Cannot read cached installer"); if (!n) break; hash.add(data.data(), n); } return hash.finish();
 }
@@ -525,13 +532,23 @@ struct UpdateClient::Impl {
         if (cancel) cancel();
         if (worker.joinable()) worker.join();
     }
-    void start(bool downloading) {
+    void set_failure(bool downloading, const char* message) {
+        info.state = UpdateInfo::Failed;
+        info.failure = downloading ? UpdateInfo::DownloadFailure : UpdateInfo::CheckFailure;
+        info.installer.clear();
+        info.message = message;
+        busy = false;
+    }
+    bool start(bool downloading) {
         std::lock_guard lock(mutex);
-        if (busy || stopping.load() || (downloading && info.state != UpdateInfo::Available)) return;
+        const bool can_download = info.state == UpdateInfo::Available ||
+            (info.state == UpdateInfo::Failed && info.failure == UpdateInfo::DownloadFailure);
+        if (busy || stopping.load() || (downloading && !can_download)) return false;
         // Worker publishes busy=false only after its last mutex access; joining that
         // finished thread here cannot wait for I/O or contend with its publication.
         if (worker.joinable()) worker.join();
         busy = true; info.state = downloading ? UpdateInfo::Downloading : UpdateInfo::Checking; info.message.clear(); info.installer.clear();
+        info.failure = UpdateInfo::NoFailure;
         if (!downloading) { info.version.clear(); info.notes.clear(); candidate = {}; }
         try { worker = std::thread([this, downloading] {
             update_detail::register_cancel = [this](std::function<void()> cancel) {
@@ -546,53 +563,46 @@ struct UpdateClient::Impl {
                     std::lock_guard guard(mutex); info.installer = std::move(path); info.state = UpdateInfo::Ready; info.message = "Installer verified; ready for explicit user action"; busy = false;
                 } else {
                     (void)update_detail::version(current);
-                    // Web path first: it needs no API quota, so it still works when the
-                    // shared per-IP REST budget is exhausted. Only if the repository
-                    // serves no redirect at all do we fall back to the REST API.
-                    update_detail::Candidate found;
-                    bool web_ok = false;
+                    // Web path first: it still works when the shared REST budget is
+                    // exhausted. Only publish Current when one source really answered.
+                    std::optional<update_detail::Candidate> found;
                     std::string web_failure;
-                    try {
-                        found = update_detail::choose_from_web(current, stopping);
-                        web_ok = true;
-                    } catch (const std::exception& error) {
-                        web_failure = error.what();
-                    }
-                    if (!web_ok) {
-                        // The web path could not answer (no release, blocked host, bad
-                        // checksum file). Try the REST API as a second opinion; if that
-                        // fails too, surface the more specific web failure.
+                    try { found = update_detail::choose_from_web(current, stopping); }
+                    catch (const std::exception& error) { web_failure = error.what(); }
+                    if (!found) {
                         try {
                             auto body = update_detail::text_fetch(update_detail::api_url,
                                 update_detail::metadata_limit, stopping, true);
                             found = update_detail::choose(body, current, stopping);
-                        } catch (...) {
-                            update_detail::fail(web_failure.empty() ? "Update check failed" : web_failure.c_str());
+                        } catch (const std::exception& error) {
+                            if (web_failure.empty() || web_failure == "Latest release did not redirect" ||
+                                    web_failure == "Repository has no published release yet") throw;
+                            throw std::runtime_error(web_failure + "; release list: " + error.what());
                         }
                     }
-                    std::lock_guard guard(mutex); candidate = std::move(found); info.version = candidate.version; info.notes = candidate.notes;
+                    std::lock_guard guard(mutex); candidate = std::move(*found); info.version = candidate.version; info.notes = candidate.notes;
                     info.state = candidate.version.empty() ? UpdateInfo::Current : UpdateInfo::Available;
                     info.message = candidate.version.empty() ? "No newer official Effect Console release" : "Official update available"; busy = false;
                 }
-            } catch (const std::exception& e) { std::lock_guard guard(mutex); info.state = UpdateInfo::Failed; info.installer.clear(); info.message = e.what(); busy = false; }
-            catch (...) { std::lock_guard guard(mutex); info.state = UpdateInfo::Failed; info.installer.clear(); info.message = "Unexpected update failure"; busy = false; }
-        }); } catch (...) { busy = false; info.state = UpdateInfo::Failed; info.message = "Cannot start update worker"; }
+            } catch (const std::exception& e) { std::lock_guard guard(mutex); set_failure(downloading, e.what()); }
+            catch (...) { std::lock_guard guard(mutex); set_failure(downloading, "Unexpected update failure"); }
+        }); } catch (...) { set_failure(downloading, "Cannot start update worker"); return false; }
+        return true;
     }
 };
 UpdateClient::UpdateClient(std::string current_version, std::filesystem::path cache_dir) : impl_(std::make_unique<Impl>(std::move(current_version), std::move(cache_dir))) {}
 UpdateClient::~UpdateClient() = default;
-void UpdateClient::check() { impl_->start(false); }
-void UpdateClient::download() { impl_->start(true); }
+bool UpdateClient::check() { return impl_->start(false); }
+bool UpdateClient::download() { return impl_->start(true); }
 UpdateInfo UpdateClient::status() const { std::lock_guard lock(impl_->mutex); return impl_->info; }
-std::shared_ptr<void> UpdateClient::lock_ready_installer() const {
-    update_detail::Candidate candidate; std::filesystem::path directory, selected;
+std::shared_ptr<void> UpdateClient::lock_ready_installer(const std::filesystem::path& selected) {
+    update_detail::Candidate candidate; std::filesystem::path directory;
     {
         std::lock_guard lock(impl_->mutex);
         if (impl_->busy || impl_->info.state != UpdateInfo::Ready) update_detail::fail("Installer is not ready");
-        candidate = impl_->candidate; directory = impl_->cache; selected = impl_->info.installer;
+        if (impl_->info.installer != selected) update_detail::fail("Selected installer has changed");
+        candidate = impl_->candidate; directory = impl_->cache;
     }
-    const auto expected = directory / update_detail::wide("EffectConsoleUpdate-" + candidate.version + "-" + candidate.hash + ".exe");
-    if (selected != expected) update_detail::fail("Installer path changed");
     struct Lease {
         update_detail::Cache cache;
         update_detail::Handle file;
@@ -615,6 +625,20 @@ std::shared_ptr<void> UpdateClient::lock_ready_installer() const {
                 update_detail::fail("Installer launch path identity changed");
         }
     };
-    return std::make_shared<Lease>(directory, expected, candidate);
+    std::shared_ptr<void> lease;
+    try {
+        const auto expected = directory / update_detail::wide("EffectConsoleUpdate-" + candidate.version + "-" + candidate.hash + ".exe");
+        if (selected != expected) update_detail::fail("Installer path changed");
+        lease = std::make_shared<Lease>(directory, expected, candidate);
+    } catch (const std::exception& error) {
+        std::lock_guard lock(impl_->mutex);
+        if (impl_->info.state == UpdateInfo::Ready && impl_->info.installer == selected)
+            impl_->set_failure(true, error.what());
+        throw;
+    }
+    std::lock_guard lock(impl_->mutex);
+    if (impl_->info.state != UpdateInfo::Ready || impl_->info.installer != selected)
+        update_detail::fail("Selected installer has changed");
+    return lease;
 }
 } // namespace xfx

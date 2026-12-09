@@ -1,7 +1,14 @@
-param([string]$Check = '')
+﻿param([string]$Check = '', [switch]$AllowRunningAE)
 $ErrorActionPreference = 'Stop'
 $ae = @(Get-Process | Where-Object { $_.ProcessName -match '(?i)afterfx|after.?effects' })
-if ($ae.Count) { throw 'After Effects must be exited before native UI tests; no process was terminated.' }
+if($ae.Count -and -not $AllowRunningAE){throw 'After Effects must be exited before native UI tests; no process was terminated.'}
+if($AllowRunningAE) {
+    # Explicit user opt-in only. This list contains isolated own-window checks,
+    # not the legacy physical SendInput fixtures or host/project operations.
+    $isolated=@('--hotpath-surfaces','--idle-handoff','--ime-target-restore','--ui-update-regression','--ui-latency-profile','--ui-latency-detailed','--cold-settings-open','--cold-search-open','--slot-workflow','--actual-menus','--owned-combo','--combo-rapid','--popup-production','--drag-regression','--digit-regression','--shortcut-choice-roundtrip','--settings-bool-roundtrip','--apply-lifecycle','--apply-click','--drag-cleanup','--hotkey-guards','--combo-geometry','--combo-light','--filter-surface','--redraw-visibility','--home-restored','--diagnostics-written','--search-resize','--ime-retry','--ime-pending-restore','--ime-session-balance')
+    if($Check -notin $isolated){throw 'Running-AE override requires an isolated named check; no whole-suite/physical input run.'}
+    Write-Warning 'Explicit running-AE override: standalone fixture only; AE is not launched, stopped or controlled.'
+}
 $root = Split-Path -Parent $PSScriptRoot
 $vcvars = 'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat'
 $outDir = Join-Path $root 'native\build\ui-tests'

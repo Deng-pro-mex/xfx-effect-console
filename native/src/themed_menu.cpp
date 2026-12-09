@@ -61,7 +61,8 @@ constexpr UINT_PTR kMenuRoundSubclassId = 0xB601;
 constexpr UINT kMenuRoundTimerId = 0xB602;
 
 void apply_menu_round_region(HWND window, bool redraw) {
-    if (!window || !IsWindow(window)) return;
+    static thread_local bool updating = false;
+    if (updating || !window || !IsWindow(window)) return;
     RECT bounds{};
     if (!GetWindowRect(window, &bounds)) return;
     const int width = bounds.right - bounds.left;
@@ -69,15 +70,19 @@ void apply_menu_round_region(HWND window, bool redraw) {
     const int dpi = GetDpiForWindow(window);
     const int radius = MulDiv(6, dpi ? dpi : 96, 96);
     if (width <= radius * 2 || height <= radius * 2) return;
-    RECT existing{};
-    if (GetWindowRgnBox(window, &existing) != ERROR && existing.right - existing.left == width &&
-        existing.bottom - existing.top == height) return;
     HRGN region = CreateRoundRectRgn(0, 0, width + 1, height + 1, radius * 2, radius * 2);
-    if (region && !SetWindowRgn(window, region, redraw ? TRUE : FALSE)) DeleteObject(region);
+    if (!region) return;
+    HRGN existing = CreateRectRgn(0, 0, 0, 0);
+    const bool same = existing && GetWindowRgn(window, existing) != ERROR && EqualRgn(existing, region);
+    if (existing) DeleteObject(existing);
+    if (same) { DeleteObject(region); return; }
+    updating = true;
+    if (!SetWindowRgn(window, region, redraw ? TRUE : FALSE)) DeleteObject(region);
+    updating = false;
 }
 
 LRESULT CALLBACK menu_round_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam,
-                                 UINT_PTR id, DWORD_PTR) {
+                                 UINT_PTR id, DWORD_PTR data) {
     if (message == WM_NCDESTROY) {
         RemoveWindowSubclass(hwnd, menu_round_proc, id);
         return DefSubclassProc(hwnd, message, wparam, lparam);
@@ -87,26 +92,34 @@ LRESULT CALLBACK menu_round_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM 
     if (message == WM_WINDOWPOSCHANGED || message == WM_SIZE || message == WM_SHOWWINDOW ||
         message == WM_PAINT || message == WM_NCPAINT)
         apply_menu_round_region(hwnd, false);
+    if (message == WM_NCPAINT && data) {
+        const auto& colors = *reinterpret_cast<const ThemeColors*>(data);
+        RECT frame{}, client{}; POINT origin{};
+        if (GetWindowRect(hwnd,&frame) && GetClientRect(hwnd,&client) && ClientToScreen(hwnd,&origin)) {
+            OffsetRect(&client,origin.x-frame.left,origin.y-frame.top);
+            OffsetRect(&frame,-frame.left,-frame.top);
+            if (HDC dc=GetWindowDC(hwnd)) {
+                const int saved=SaveDC(dc);
+                ExcludeClipRect(dc,client.left,client.top,client.right,client.bottom);
+                const int diameter=MulDiv(12,GetDpiForWindow(hwnd),96);
+                const HPEN pen=CreatePen(PS_SOLID,1,colors.divider);
+                const HBRUSH brush=CreateSolidBrush(colors.surface);
+                if(pen && brush && saved) {
+                    SelectObject(dc,pen);SelectObject(dc,brush);
+                    RoundRect(dc,frame.left,frame.top,frame.right,frame.bottom,diameter,diameter);
+                }
+                if(saved)RestoreDC(dc,saved);
+                if(pen)DeleteObject(pen);if(brush)DeleteObject(brush);ReleaseDC(hwnd,dc);
+            }
+        }
+        return 0;
+    }
     return DefSubclassProc(hwnd, message, wparam, lparam);
 }
 
 } // namespace
 
-// Applies the console's rounded corner to every popup menu window of this thread that is
-// currently open, and starts watching each one so later resizes stay rounded.
-void round_open_menu_windows() {
-    bool found = false;
-    EnumThreadWindows(GetCurrentThreadId(), [](HWND window, LPARAM raw) -> BOOL {
-        auto* seen = reinterpret_cast<bool*>(raw);
-        wchar_t name[32]{};
-        if (!GetClassNameW(window, name, 32)) return TRUE;
-        if (wcscmp(name, L"#32768") != 0) return TRUE;
-        *seen = true;
-        SetWindowSubclass(window, menu_round_proc, kMenuRoundSubclassId, 0);
-        apply_menu_round_region(window, false);
-        return TRUE;
-    }, reinterpret_cast<LPARAM>(&found));
-}
+// Discovery is scoped to the live PopupSession below, never every AE menu on this thread.
 
 namespace {
 
@@ -135,6 +148,16 @@ public:
         previous_ = top_; top_ = this;
     }
     ~PopupSession() {
+        if (round_user_) {
+            round_user_ = false;
+            if (--round_users_ == 0) { UnhookWindowsHookEx(round_hook_); round_hook_ = nullptr; }
+        }
+        for (HWND window : rounded_) {
+            DWORD_PTR data = 0;
+            if (GetWindowSubclass(window, menu_round_proc, reinterpret_cast<UINT_PTR>(this), &data) &&
+                data == reinterpret_cast<DWORD_PTR>(&colors_))
+                RemoveWindowSubclass(window, menu_round_proc, reinterpret_cast<UINT_PTR>(this));
+        }
         // Pop even actionless sessions: an outer hook must never handle an inner
         // menu loop. Hook dispatch always consults exactly the top session.
         if (hook_user_ && --hook_users_ == 0) {
@@ -171,6 +194,10 @@ public:
         collect(menu);
         validate_actions();
         visible_.reserve(backgrounds_.size());
+        rounded_.reserve(backgrounds_.size());
+        if (!round_hook_) round_hook_ = SetWindowsHookExW(WH_CALLWNDPROC, round_proc, nullptr, GetCurrentThreadId());
+        if (!round_hook_) throw std::runtime_error("Cannot observe menu windows");
+        ++round_users_; round_user_ = true;
         if (!actions_.empty()) {
             if (!filter_hook_) filter_hook_ = SetWindowsHookExW(WH_MSGFILTER, filter_proc, nullptr, GetCurrentThreadId());
             if (!filter_hook_) throw std::runtime_error("Cannot hook menu input");
@@ -211,8 +238,43 @@ public:
     }
 
     UINT chosen() const { return chosen_; }
+    static void round_current_windows() {
+        EnumThreadWindows(GetCurrentThreadId(), [](HWND window, LPARAM)->BOOL { observe_round(window); return TRUE; }, 0);
+    }
 
 private:
+    inline static thread_local HHOOK round_hook_ = nullptr;
+    inline static thread_local unsigned round_users_ = 0;
+    inline static thread_local bool observing_round_ = false;
+    bool round_user_ = false;
+    std::vector<HWND> rounded_;
+    static void observe_round(HWND window) noexcept {
+        if (observing_round_ || !top_ || !top_->round_user_) return;
+        observing_round_ = true;
+        try {
+            auto* self = top_; MENUBARINFO bar{sizeof(bar)};
+            if (menu_window(window) && GetMenuBarInfo(window,OBJID_CLIENT,0,&bar) && self->visited_.count(bar.hMenu)) {
+                const auto id = reinterpret_cast<UINT_PTR>(self);
+                DWORD_PTR data = 0;
+                if (!GetWindowSubclass(window,menu_round_proc,id,&data)) {
+                    self->rounded_.push_back(window);
+                    if (!SetWindowSubclass(window,menu_round_proc,id,reinterpret_cast<DWORD_PTR>(&self->colors_))) {
+                        self->rounded_.pop_back(); observing_round_=false; return;
+                    }
+                }
+                apply_menu_round_region(window,false);
+            }
+        } catch (...) { /* Never unwind through User32. */ }
+        observing_round_ = false;
+    }
+    static LRESULT CALLBACK round_proc(int code, WPARAM wp, LPARAM lp) {
+        if (code >= 0 && lp) {
+            const auto& message = *reinterpret_cast<const CWPSTRUCT*>(lp);
+            if (message.message==WM_SHOWWINDOW || message.message==WM_WINDOWPOSCHANGED || message.message==WM_SIZE ||
+                message.message==WM_PAINT || message.message==WM_NCPAINT) observe_round(message.hwnd);
+        }
+        return CallNextHookEx(round_hook_,code,wp,lp);
+    }
     inline static thread_local PopupSession* top_ = nullptr;
     inline static thread_local HHOOK filter_hook_ = nullptr;
     inline static thread_local unsigned hook_users_ = 0;
@@ -548,8 +610,14 @@ private:
         IntersectClipRect(draw.hDC, draw.rcItem.left, draw.rcItem.top, draw.rcItem.right, draw.rcItem.bottom);
         const bool disabled = (draw.itemState & (ODS_DISABLED | ODS_GRAYED)) != 0 || (item.original.fState & MFS_DISABLED) != 0;
         const bool selected = (draw.itemState & ODS_SELECTED) != 0 && !disabled;
-        SetDCBrushColor(draw.hDC, selected ? colors_.selected : colors_.surface);
+        SetDCBrushColor(draw.hDC, colors_.surface);
         FillRect(draw.hDC, &draw.rcItem, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+        if(selected && !(item.original.fType & MFT_SEPARATOR)) {
+            RECT chip=draw.rcItem;InflateRect(&chip,-scale(3),-scale(2));
+            SelectObject(draw.hDC,GetStockObject(NULL_PEN));
+            SelectObject(draw.hDC,GetStockObject(DC_BRUSH));SetDCBrushColor(draw.hDC,colors_.selected);
+            RoundRect(draw.hDC,chip.left,chip.top,chip.right,chip.bottom,scale(8),scale(8));
+        }
         if (item.original.fType & MFT_SEPARATOR) {
             RECT line{draw.rcItem.left + scale(8), (draw.rcItem.top + draw.rcItem.bottom) / 2,
                       draw.rcItem.right - scale(8), (draw.rcItem.top + draw.rcItem.bottom) / 2 + 1};
@@ -672,6 +740,8 @@ private:
 };
 
 } // namespace
+
+void round_open_menu_windows() { PopupSession::round_current_windows(); }
 
 UINT track_themed_popup(HMENU menu, UINT flags, int x, int y, HWND owner,
                        const ThemeColors& colors, HFONT font) {

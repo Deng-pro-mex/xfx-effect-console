@@ -343,6 +343,111 @@ static void aliases_are_searchable() {
     assert(engine.search(L"球动作").size() == 1);
 }
 
+static void require_candidate_equivalence(const SearchEngine& engine, const std::wstring& query) {
+    auto candidates = engine.search_candidates(query);
+    const auto legacy = engine.search(query);
+    localization_require(candidates.size() == legacy.size(), "candidate/public search match count differs");
+    const auto all = engine.search_candidates(L"");
+    size_t previous = 0;
+    bool first = true;
+    for (const auto& candidate : candidates) {
+        localization_require(candidate.item && candidate.index < all.size(), "invalid candidate identity/index");
+        localization_require(first || previous < candidate.index, "candidates were sorted instead of retaining index order");
+        localization_require(all[candidate.index].index == candidate.index &&
+                             all[candidate.index].item == candidate.item, "candidate pointer/index is not engine-owned");
+        previous = candidate.index;
+        first = false;
+    }
+    std::sort(candidates.begin(), candidates.end(), [](const auto& left, const auto& right) {
+        if (left.score != right.score) return left.score < right.score;
+        return left.item->display_name < right.item->display_name;
+    });
+    for (size_t i = 0; i < candidates.size(); ++i) {
+        localization_require(candidates[i].score == legacy[i].score && *candidates[i].item == legacy[i].item,
+                             "candidate sorting cannot reproduce public search data/order/score");
+    }
+}
+
+static void lightweight_candidates_preserve_scores_indices_and_source() {
+    auto input = sample_catalog();
+    CatalogItem english{L"Zulu", "manualfull", "mf", "English-only", "vendor-z", L"效果", "ae"};
+    english.translated_name = L"译名";
+    english.aliases = {L"别名", L"alias-token"};
+    input.push_back(english);
+    CatalogItem preset{L"旅行日记转场", "", "", "Travel Transition", "", L"预设", "file"};
+    preset.item_type = L"preset";
+    preset.file_path = L"C:\\Presets\\旅行日记转场.ffx";
+    input.push_back(preset);
+    // Repeated labels must keep different application identities. Include empty
+    // display and custom pinyin to exercise derived values without mutating input.
+    input.push_back({L"Zulu", "", "", "Other Zulu", "other-z", L"效果", "ae"});
+    input.push_back({L"", "", "", "Caf\xC3\xA9", "vendor-cafe", L"效果", "ae"});
+    const auto original = input;
+    const SearchEngine engine(input);
+    const auto retained = engine.search_candidates(L"");
+    localization_require(retained.size() == input.size() && input == original, "candidate indexing changed source catalog");
+    for (size_t i = 0; i < retained.size(); ++i) {
+        localization_require(retained[i].index == i && retained[i].score == 1000,
+                             "empty query does not retain all original indices/score");
+    }
+    for (const auto* query : {L"", L"高斯", L"GAO-SI MO.HU", L"gsmh", L"Zulu", L"z", L"译名", L"别名",
+                              L"manualfull", L"mf", L"English-only", L"vendor-z", L"alias token", L"旅行日记",
+                              L"lvxingrijizhuanchang", L"lxrjzc", L"café", L"ＣＡＦÉ", L"not-present-987", L"---"}) {
+        require_candidate_equivalence(engine, query);
+    }
+    // These fixed scores independently guard the field priorities, not just
+    // equality between two wrappers around the same scoring implementation.
+    for (const auto& [query, expected] : std::vector<std::pair<std::wstring, int>>{
+             {L"Zulu", 0}, {L"Zu", 10}, {L"ulu", 20}, {L"译名", 5}, {L"译", 15}, {L"名", 25},
+             {L"alias-token", 25}, {L"alias", 28}, {L"token", 29}, {L"manualfull", 30},
+             {L"manual", 35}, {L"full", 40}, {L"mf", 50}, {L"English-only", 70},
+             {L"English", 75}, {L"only", 80}, {L"vendor-z", 90}, {L"vendor", 95}}) {
+        const auto candidates = engine.search_candidates(query);
+        const auto found = std::find_if(candidates.begin(), candidates.end(), [](const auto& candidate) {
+            return candidate.item->match_name == "vendor-z";
+        });
+        localization_require(found != candidates.end() && found->score == expected,
+                             "candidate changed an established exact/prefix/contains score");
+    }
+    // Calls and owning public results must not invalidate or alias mutable data.
+    auto owning = engine.search(L"");
+    owning.front().item.display_name = L"caller-owned edit";
+    owning.front().item.aliases.push_back(L"caller-owned alias");
+    const auto again = engine.search_candidates(L"");
+    for (size_t i = 0; i < retained.size(); ++i) {
+        localization_require(again[i].item == retained[i].item &&
+                             again[i].item->display_name != L"caller-owned edit",
+                             "const searches invalidated a candidate or public results alias the index");
+    }
+    localization_require(input == original, "search mutated original input/custom fields");
+    require_candidate_equivalence(SearchEngine({}), L"");
+    std::cout << "PASS lightweight candidates: index order, stable borrowed pointers, owning public copies and score priorities\n";
+}
+
+static void lightweight_candidates_cover_ten_thousand_presets() {
+    std::vector<CatalogItem> items;
+    items.reserve(10000);
+    for (size_t index = 0; index < 10000; ++index) {
+        CatalogItem item;
+        item.display_name = L"Preset " + std::to_wstring(9999 - index);
+        item.english_name = "Preset " + std::to_string(9999 - index);
+        item.item_type = L"preset";
+        item.category = L"预设";
+        item.file_path = L"C:\\Presets\\group-" + std::to_wstring(index % 20) + L"\\" + item.display_name + L".ffx";
+        item.aliases = {L"共享别名", L"batch" + std::to_wstring(index % 7)};
+        items.push_back(std::move(item));
+    }
+    const auto original = items;
+    const SearchEngine engine(items);
+    for (const auto* query : {L"", L"preset", L"Preset 99", L"batch3", L"共享别名", L"gxbm", L"not-present"})
+        require_candidate_equivalence(engine, query);
+    const auto all = engine.search_candidates(L"preset");
+    localization_require(all.size() == 10000 && all.front().index == 0 && all.back().index == 9999 &&
+                         all.front().item->file_path == original.front().file_path && items == original,
+                         "large preset candidate catalog lost order, path or source isolation");
+    std::cout << "PASS lightweight candidate equivalence on 10000 presets with Chinese aliases and full-result queries\n";
+}
+
 static void display_cleanup_rules_are_exact_and_search_preserving() {
     assert(std::size(xfx::kDisplayLabelCleanups)==82);
     for(const auto& rule:xfx::kDisplayLabelCleanups) {
@@ -356,6 +461,43 @@ static void display_cleanup_rules_are_exact_and_search_preserving() {
         const SearchEngine engine({item});assert(engine.search(rule.previous).size()==1);
         auto custom=item;custom.translated_name=L"团队自定义译名";xfx::enrich_catalog_item(custom);
         assert(custom.translated_name==L"团队自定义译名");
+        const auto once = item;
+        xfx::enrich_catalog_item(item);
+        localization_require(item == once, "repeated cleanup/enrichment duplicated aliases or changed pinyin");
+        CatalogItem unrelated{L"Unrelated", "", "", "Unrelated", "unrelated-cleanup-id", L"效果", "ae"};
+        unrelated.translated_name = rule.previous;
+        xfx::enrich_catalog_item(unrelated);
+        localization_require(unrelated.translated_name == rule.previous && unrelated.aliases.empty(),
+                             "old label alone triggered a cleanup for a different identity");
+        auto typed = once;
+        typed.item_type = L"preset";
+        typed.translated_name = rule.previous;
+        xfx::enrich_catalog_item(typed);
+        localization_require(typed.translated_name == rule.previous, "effect cleanup changed a preset");
+        if (!*rule.match_name) {
+            // Both canonical-English and display-only fallback identities survive.
+            auto canonical = once;
+            canonical.translated_name = rule.previous;
+            canonical.english_name = " \t" + std::string(rule.english_name) + "\r\n ";
+            canonical.display_name = L"Unrelated";
+            xfx::enrich_catalog_item(canonical);
+            localization_require(canonical.translated_name == rule.replacement, "canonical English cleanup identity changed");
+            auto display_only = once;
+            display_only.translated_name = rule.previous;
+            display_only.english_name = "Unrelated";
+            display_only.display_name = L"--" + localization_utf8(rule.english_name) + L"__";
+            xfx::enrich_catalog_item(display_only);
+            localization_require(display_only.translated_name == rule.replacement, "normalized display cleanup fallback changed");
+        } else {
+            auto canonical = once;
+            canonical.translated_name = rule.previous;
+            canonical.match_name = " \t" + std::string(rule.match_name) + "\r\n ";
+            for (auto& ch : canonical.match_name) if (ch >= 'a' && ch <= 'z') ch = static_cast<char>(ch - 'a' + 'A');
+            const auto identity = canonical.match_name;
+            xfx::enrich_catalog_item(canonical);
+            localization_require(canonical.translated_name == rule.replacement && canonical.match_name == identity,
+                                 "canonical match-name cleanup identity changed or was rewritten");
+        }
     }
 }
 
@@ -548,6 +690,7 @@ static void actual_ae_inventory_has_chinese_without_rewriting_effect_identities(
     std::ifstream input(fixture, std::ios::binary);
     localization_require(input.good(), "cannot read real AE effect inventory fixture");
     std::vector<CatalogItem> items;
+    std::vector<CatalogItem> visible_items;
     std::string line;
     size_t missing = 0;
     std::string first_missing;
@@ -568,12 +711,21 @@ static void actual_ae_inventory_has_chinese_without_rewriting_effect_identities(
         if (!chinese) { ++missing; if (first_missing.empty()) first_missing = id; }
         else localization_require(!item.pinyin_full_variants.empty() && !item.pinyin_initial_variants.empty(),
                                   "Chinese inventory label has no generated pinyin: " + id);
+        if (xfx::effect_is_discoverable(item.match_name, item.english_name, line.substr(second + 1)))
+            visible_items.push_back(item);
         items.push_back(std::move(item));
     }
     localization_require(items.size() == 1401, "actual AE inventory fixture count changed");
     localization_require(!missing, "actual AE inventory missing translations: " + std::to_string(missing) +
                                   "; first=" + first_missing);
     SearchEngine engine(items);
+    localization_require(visible_items.size() == 1203, "candidate visible inventory fixture count changed");
+    const SearchEngine visible_engine(visible_items);
+    for (const auto* query : {L"", L"b", L"bc", L"bcc", L"高斯", L"gaosimohu", L"gsmh", L"投影", L"sapphire", L"ADBE", L"no-result-987"}) {
+        require_candidate_equivalence(engine, query);
+        require_candidate_equivalence(visible_engine, query);
+    }
+    std::cout << "PASS lightweight candidate equivalence on actual 1401 registrations/1203 discoverable effects\n";
     // Sample the public search interface across the complete inventory, not a
     // table-derived expected output. Every sampled ID must remain applicable.
     for (size_t i = 0; i < items.size(); i += 19) {
@@ -655,6 +807,26 @@ static void settings_round_trip() {
     std::filesystem::remove(path);
 }
 
+static void strict_import_preserves_invalid_input() {
+    const auto path=std::filesystem::temp_directory_path()/"xfx-import-validation-test.ini";
+    for(const auto* text:{"", "# comment only\n", "Hello=world\n", "ShowSlotRow=yes\n", "RowSlot0oops=x\n", "Slot1=x\nSlot1=y\n", "ResultDigitShortcut=1\nResultDigitModifier=\n", "SlotRowModifier=Ctrl\nResultDigitModifier=Ctrl\n", "Hotkey=nonsense\n"}) {
+        {std::ofstream out(path,std::ios::binary|std::ios::trunc);out<<text;}
+        bool rejected=false;try{xfx::SettingsStore::load_import(path);}catch(const std::exception&){rejected=true;}
+        assert(rejected);
+    }
+    xfx::Settings expected;expected.row_slots[0]=L"Glow";expected.slot_button_labels[0]=L"备注";
+    xfx::SettingsStore::save(path,expected);
+    const auto actual=xfx::SettingsStore::load_import(path);assert(actual.row_slots==expected.row_slots && actual.slot_button_labels==expected.slot_button_labels);
+    expected.row_slots[0]=L"Glow\nHotkey=Alt+X";
+    bool rejected=false;try{xfx::SettingsStore::save(path,expected);}catch(const std::exception&){rejected=true;}
+    assert(rejected);assert(xfx::SettingsStore::load_import(path).row_slots==actual.row_slots);
+    {std::ofstream out(path,std::ios::binary|std::ios::trunc);out<<"RowSlotLabel0=note\nImeMode=chinese-on-open\nUseEnglishMode=0\n";}
+    const auto legacy=xfx::SettingsStore::load_import(path);
+    assert(legacy.slot_button_labels[0]==L"note" && legacy.ime_mode==xfx::ImeMode::ChineseOnOpen);
+    std::filesystem::remove(path);
+    std::cout<<"PASS strict imports reject empty/foreign/duplicate/invalid/conflicting inputs and protect second-row fields\n";
+}
+
 static void hotkey_parser_accepts_custom_shortcuts() {
     xfx::HotkeySpec spec;
     assert(xfx::parse_hotkey(L"Ctrl+Alt+K", &spec));
@@ -731,6 +903,8 @@ int main() {
     english_search_works_when_display_name_is_missing();
     translated_name_is_searchable();
     aliases_are_searchable();
+    lightweight_candidates_preserve_scores_indices_and_source();
+    lightweight_candidates_cover_ten_thousand_presets();
     display_cleanup_rules_are_exact_and_search_preserving();
     effect_label_uses_single_line_bilingual_format();
     exact_match_ranks_first();
@@ -744,6 +918,7 @@ int main() {
     third_party_effects_keep_brands_and_gain_chinese_pinyin_search();
     sapphire_warp_effects_translate_with_padded_or_case_changed_host_names();
     settings_round_trip();
+    strict_import_preserves_invalid_input();
     hotkey_parser_accepts_custom_shortcuts();
     hotkey_parser_accepts_function_keys();
     hotkey_parser_rejects_missing_key();

@@ -38,7 +38,7 @@ struct Settings {
     // Key that runs favourites (modifier+1..9). Empty means Ctrl.
     std::wstring slot_row_modifier = L"Ctrl";
     // Key that applies the Nth visible result (modifier+1..9). Empty means none.
-    std::wstring result_digit_modifier = L"";
+    std::wstring result_digit_modifier = L"Alt";
     // Text shown in each of the nine favourites buttons.
     std::array<std::wstring, 9> slot_button_labels{};
     // Independent bindings for the optional second strip. Kept separate from `slots`
@@ -57,12 +57,17 @@ struct Settings {
     std::array<std::wstring, 9> slots{};
     std::map<std::wstring, std::vector<std::wstring>> custom_aliases;
     std::array<std::wstring, 9> slot_labels{};
+    // 全字段比较用于已成功落盘快照；不改变配置格式。
+    bool operator==(const Settings&) const = default;
 };
 
 class SettingsStore {
 public:
     // Startup allows a missing file. Explicit imports require a readable file.
     static Settings load(const std::filesystem::path& path, bool required = false);
+    // User import is strict; startup remains compatible with legacy/unknown records.
+    static Settings load_import(const std::filesystem::path& path);
+    static void validate_import(const Settings& settings);
     static void save(const std::filesystem::path& path, const Settings& settings);
     static void export_file(const std::filesystem::path& source, const std::filesystem::path& target);
 };

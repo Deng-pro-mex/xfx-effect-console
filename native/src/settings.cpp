@@ -1,4 +1,6 @@
 #include "settings.h"
+#include "hotkey.h"
+#include <set>
 #include <windows.h>
 #include <algorithm>
 #include <fstream>
@@ -55,6 +57,9 @@ void validate_field(const std::wstring& value, bool tab_delimited_key = false) {
 
 void validate_settings(const Settings& settings) {
     validate_field(settings.hotkey);
+    if(static_cast<int>(settings.theme_mode)<0 || static_cast<int>(settings.theme_mode)>2 ||
+       static_cast<int>(settings.ime_mode)<0 || static_cast<int>(settings.ime_mode)>3)
+        throw std::invalid_argument("主题或输入法模式超出有效范围，未保存。");
     validate_field(settings.capture_directory, true);
     if (!settings.capture_directory.empty() && !std::filesystem::path(settings.capture_directory).is_absolute())
         throw std::invalid_argument("快照保存位置必须是绝对路径。");
@@ -67,6 +72,10 @@ void validate_settings(const Settings& settings) {
     }
     for (const auto& value : settings.slots) validate_field(value);
     for (const auto& value : settings.slot_labels) validate_field(value);
+    for (const auto& value : settings.row_slots) validate_field(value);
+    for (const auto& value : settings.slot_button_labels) validate_field(value);
+    validate_field(settings.slot_row_modifier);
+    validate_field(settings.result_digit_modifier);
     for (const auto& entry : settings.custom_aliases) {
         validate_field(entry.first, true);
         for (const auto& alias : entry.second) validate_field(alias);
@@ -110,6 +119,8 @@ void atomic_write(const std::filesystem::path& path, const std::string& bytes) {
 
 } // namespace
 
+static Settings parse_settings_bytes(const std::string& raw);
+
 Settings SettingsStore::load(const std::filesystem::path& path, bool required) {
     Settings settings;
     std::ifstream input(path, std::ios::binary);
@@ -121,6 +132,11 @@ Settings SettingsStore::load(const std::filesystem::path& path, bool required) {
     }
     const std::string raw(std::istreambuf_iterator<char>(input), {});
     if (input.bad()) throw std::runtime_error("读取配置文件失败。");
+    return parse_settings_bytes(raw);
+}
+
+static Settings parse_settings_bytes(const std::string& raw) {
+    Settings settings;
     std::wistringstream lines(decode_settings(raw));
     std::wstring line;
     bool explicit_theme_mode = false;
@@ -138,7 +154,7 @@ Settings SettingsStore::load(const std::filesystem::path& path, bool required) {
         } else if (line.rfind(L"UseEnglishMode=", 0) == 0) {
             // Legacy key from before the mode dropdown existed.
             settings.use_english_mode = line.substr(15) == L"1";
-            settings.ime_mode = settings.use_english_mode ? ImeMode::Restore : ImeMode::Disabled;
+            if(!explicit_ime_mode)settings.ime_mode = settings.use_english_mode ? ImeMode::Restore : ImeMode::Disabled;
         } else if (line.rfind(L"FixedWindow=", 0) == 0) {
             settings.fixed_window = line.substr(12) == L"1";
         } else if (line.rfind(L"AutoClose=", 0) == 0) {
@@ -169,7 +185,7 @@ Settings SettingsStore::load(const std::filesystem::path& path, bool required) {
         } else if (line.rfind(L"RowSlot", 0) == 0) {
             // RowSlotN=key for the optional second strip.
             const bool is_label = line.rfind(L"RowSlotLabel", 0) == 0;
-            const size_t offset = is_label ? 13 : 7;
+            const size_t offset = is_label ? 12 : 7;
             const auto rest = line.substr(offset);
             const auto equals = rest.find(L'=');
             if (equals != std::wstring::npos) {
@@ -229,6 +245,8 @@ Settings SettingsStore::load(const std::filesystem::path& path, bool required) {
     }
     return settings;
 }
+
+#include "settings_import.h"
 
 void SettingsStore::save(const std::filesystem::path& path, const Settings& settings) {
     validate_settings(settings);

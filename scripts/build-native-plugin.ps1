@@ -2,7 +2,8 @@
 param(
     [string]$ProjectRoot,
     [ValidateSet('Debug', 'Release')]
-    [string]$Configuration = 'Release'
+    [string]$Configuration = 'Release',
+    [switch]$AllowRunningAE
 )
 
 $ErrorActionPreference = 'Stop'
@@ -12,14 +13,16 @@ $cl = 'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\M
 $project = Join-Path $ProjectRoot 'native\plugin\XFXNativeConsole.vcxproj'
 $output = Join-Path $ProjectRoot 'artifacts\native-plugin'
 
-# Building a loaded AEX can fail halfway through or leave AE with a stale
-# module. Keep the same conservative process policy as the installer: never
-# terminate AE, and require the caller to close both stable and beta hosts.
+# Default remains conservative. An explicit user-authorized override only
+# builds workspace artifacts, never a loaded installed file. It never stops AE;
+# disk installation and next-restart activation are separate guarded operations.
 $runningAe = @(Get-Process -Name AfterFX, AfterFX.com, AfterFXa, AfterFXBeta, AfterFXBeta.com -ErrorAction SilentlyContinue)
-if ($runningAe.Count) {
+if ($runningAe.Count -and -not $AllowRunningAE) {
     $names = ($runningAe | ForEach-Object { "$($_.ProcessName)#$($_.Id)" }) -join ', '
     throw "After Effects 正在运行（$names）。请先退出所有 AE 后再构建；本脚本不会关闭 AE。"
 }
+
+if($AllowRunningAE){Write-Warning 'Explicit running-AE override: build only to workspace artifacts; loaded host stays unchanged until a later restart.'}
 
 if (-not (Test-Path -LiteralPath $msbuild)) { throw "找不到 MSBuild：$msbuild" }
 if (-not (Test-Path -LiteralPath $cl)) { throw "找不到 C++ 编译器：$cl" }

@@ -42,6 +42,16 @@ bool integer_argument(const XfxTaggedData& value, std::uint64_t& number) {
 
 namespace xfx {
 ScriptBridge::ScriptBridge(std::function<Clock::time_point()> now) : now_(std::move(now)) {}
+bool ScriptBridge::has_pending_requests() const noexcept {
+    try {
+        std::lock_guard lock(mutex_);
+        for(const auto id:queue_) {
+            const auto found=records_.find(id);
+            if(found!=records_.end() && found->second.state==State::Queued)return true;
+        }
+    } catch(...) {}
+    return false;
+}
 void ScriptBridge::set_light_theme(bool light_theme) { std::lock_guard lock(mutex_); light_theme_ = light_theme; palette_.reset(); }
 void ScriptBridge::set_theme(const ThemeColors& colors) {
     std::lock_guard lock(mutex_); palette_ = colors; light_theme_ = is_light_background(colors.background);

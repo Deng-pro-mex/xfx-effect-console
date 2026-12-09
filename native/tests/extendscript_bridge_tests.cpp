@@ -32,12 +32,15 @@ int main() {
     assert(bridge.status().find("\tunavailable\t") != std::string::npos);
     assert(bridge.submit(xfx::BridgeCommand::Capture).find("\tunavailable\t") != std::string::npos);
     assert(!bridge.take_request());
+    assert(!bridge.has_pending_requests());
     bridge.set_available(true);
     assert(bridge.status() == "XFX1\tREADY\t10003");
     const auto first = queued_id(bridge.submit(xfx::BridgeCommand::Capture));
+    assert(bridge.has_pending_requests());
     assert(bridge.status(first).starts_with("XFX1\tPENDING\t"));
     const auto request = bridge.take_request();
     assert(request && request->id == first && request->command == xfx::BridgeCommand::Capture);
+    assert(!bridge.has_pending_requests()); // Running work must not poll the empty queued-task hint.
     assert(!bridge.take_request());
     assert(bridge.complete(first, {true, 2, "", "中文快照\t已保存\r\n测试"}));
     assert(bridge.status(first) == "XFX1\tOK\t" + std::to_string(first) + "\t2\t中文快照 已保存  测试");
@@ -46,6 +49,7 @@ int main() {
 
     const auto cancelled = queued_id(bridge.submit(xfx::BridgeCommand::Gallery));
     assert(bridge.cancel(cancelled).find("\tcancelled\t") != std::string::npos);
+    assert(!bridge.has_pending_requests());
     assert(!bridge.take_request());
     const auto running = queued_id(bridge.submit(xfx::BridgeCommand::Show));
     assert(bridge.take_request()->id == running);

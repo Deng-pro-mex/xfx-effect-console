@@ -127,8 +127,9 @@ static void check_settings_redraw_visibility() {
 }
 
 static void check_console_paint_geometry() {
+    assert(ensure_settings_controls(g_state->window)); // includes settings button shapes, not absent HWND no-ops
     check_console_frame_geometry();
-    for (HWND button : {g_state->capture, g_state->slot, g_state->preferences,
+    for (HWND button : {g_state->capture, g_state->preferences,
         g_state->refresh, g_state->dictionary,
         g_state->import_settings, g_state->export_settings})
         check_button_round_geometry(button);

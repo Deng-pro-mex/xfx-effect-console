@@ -30,10 +30,13 @@
     var commands = ["screenshot", "export", "preferences", "logo"];
     var tips = ["保存当前合成快照", "导出当前合成帧", "设置", "关于 效果控制台"];
     var ready = false, closed = false, pendingId = 0, taskId = 0, pendingSince = 0;
-    var libraryPath = "";
+    var libraryPath = "", library = null;
+    // Each panel owns one ExternalObject reference. Never share/unload another panel's.
+    var appearanceInterval = 2000, appearanceApplied = false, lastUpdateState = "";
+    var pendingCommand = "", watchingUpdate = false;
     var appearance = {background:[32/255,32/255,32/255,1], ink:[176/255,176/255,176/255,1],
         accent:[20/255,111/255,203/255,1], pressed:[68/255,68/255,68/255,1]};
-    var lastAppearanceCheck = -1000;
+    var lastAppearanceCheck = -appearanceInterval;
     var waves = [[],[],[],[]], animationTask = 0, dismissTask = 0, appearanceTask = 0, reduceMotion = false;
     var statusLabel = panel.add("statictext", [29, 53, 177, 73], "就绪");
     var updateButton = panel.add("button", [89, 53, 177, 73], "更新");
@@ -55,7 +58,7 @@
     function status(text,success) {
         if(closed) return;
         if(dismissTask) { try { app.cancelTask(dismissTask); } catch(ignored){} dismissTask=0; }
-        try { statusLabel.text=text; } catch(invalidControl) { dispose(); return; }
+        try { statusLabel.text=text; statusLabel.helpTip=text; } catch(invalidControl) { dispose(); return; }
         if(success) dismissTask=app.scheduleTask("$.global.__XFXConsoleCNPanels.dismiss("+clientId+");",2000,false);
         repaint();
     }
@@ -80,8 +83,11 @@
 
     function setEnabled(enabled) {
         try {
+            // This is a request state transition, not the idle path. Write each
+            // button so invalid/disposed ScriptUI controls still fail closed.
             for (var i = 0; i < buttons.length; ++i) buttons[i].enabled = enabled;
-            updateButton.enabled = enabled;
+            var updateEnabled = enabled && lastUpdateState !== "downloading" && lastUpdateState !== "checking";
+            if (updateButton.enabled !== updateEnabled) updateButton.enabled = updateEnabled;
             return true;
         } catch (invalidControl) {
             dispose();
@@ -116,57 +122,106 @@
             return {state: state, id: Number(fields[2])};
         }
         if (state === "OK" && fields.length === 5 && validInteger(fields[2], 1) && validInteger(fields[3], 0)) {
-            return {state: state, id: Number(fields[2]), message: fields[4]};
+            return {state: state, id: Number(fields[2]), count: Number(fields[3]), message: fields[4]};
         }
         if (state === "ERROR" && fields.length === 5 && validInteger(fields[2], 0)) {
             return {state: state, id: Number(fields[2]), code: fields[3], message: fields[4]};
         }
         throw Error("原生插件返回了不完整的结果，请重试。");
     }
+    function releaseLibrary() {
+        var owned = library;
+        library = null; // Clear first: an unload failure or re-entry cannot release twice.
+        if (owned) { try { owned.unload(); } catch (ignoredUnload) {} }
+    }
     function invoke(command, argument) {
-        var library;
         try {
-            library = new ExternalObject("lib:" + libraryPath);
-            var version = Number(library.version);
-            if (!isFinite(version) || version < 10003 || version >= 20000) {
-                throw Error("原生插件版本不兼容，请安装与此面板配套的版本。");
+            if (!library) {
+                library = new ExternalObject("lib:" + libraryPath);
+                var version = Number(library.version);
+                if (!isFinite(version) || version < 10003 || version >= 20000) {
+                    throw Error("原生插件版本不兼容，请安装与此面板配套的版本。");
+                }
             }
             return parseReply(argument === undefined ? library.execute(command) : library.execute(command, argument));
-        } finally {
-            if (library) library.unload();
+        } catch (error) {
+            // Do not replay actions: an execute can throw after accepting a request.
+            // A later independent call may reconnect with a fresh owned reference.
+            releaseLibrary();
+            throw error;
         }
     }
     function applyAppearance(reply) {
         if (reply.state !== "THEME") throw Error(reply.message || "无法读取原生插件的界面主题。");
+        var backgroundChanged = !appearanceApplied || appearance.background.join(",") !== reply.background.join(",");
+        var inkChanged = !appearanceApplied || appearance.ink.join(",") !== reply.ink.join(",");
+        var changed = backgroundChanged || inkChanged || appearance.accent.join(",") !== reply.accent.join(",") ||
+            appearance.pressed.join(",") !== reply.pressed.join(",");
         appearance = reply;
-        panel.graphics.backgroundColor = panel.graphics.newBrush(panel.graphics.BrushType.SOLID_COLOR, appearance.background);
-        toolbar.graphics.backgroundColor = toolbar.graphics.newBrush(toolbar.graphics.BrushType.SOLID_COLOR, appearance.background);
-        statusLabel.graphics.foregroundColor=statusLabel.graphics.newPen(statusLabel.graphics.PenType.SOLID_COLOR,blend(appearance.background,appearance.ink,.55),1);
-        lastAppearanceCheck = (new Date()).getTime();
+        if (backgroundChanged) {
+            panel.graphics.backgroundColor = panel.graphics.newBrush(panel.graphics.BrushType.SOLID_COLOR, appearance.background);
+            toolbar.graphics.backgroundColor = toolbar.graphics.newBrush(toolbar.graphics.BrushType.SOLID_COLOR, appearance.background);
+        }
+        if (backgroundChanged || inkChanged)
+            statusLabel.graphics.foregroundColor=statusLabel.graphics.newPen(statusLabel.graphics.PenType.SOLID_COLOR,blend(appearance.background,appearance.ink,.55),1);
+        appearanceApplied = true;
+        return changed;
     }
-    function refreshAppearance() {
-        if (!ready || closed) return;
-        var elapsed = (new Date()).getTime() - lastAppearanceCheck;
-        if (elapsed >= 0 && elapsed < 500) return;
-        lastAppearanceCheck = (new Date()).getTime();
-        try { applyAppearance(invoke("appearance")); } catch (ignored) { /* Keep the last valid palette during repaint. */ }
+    function panelVisible() {
+        // Parent visibility covers a hidden palette/container too. Some docked AE
+        // versions do not expose inactive-tab visibility; those retain the slow poll.
+        for (var control = panel; control; control = control.parent)
+            if (control.visible === false) return false;
+        return true;
+    }
+    function applyUpdate(update) {
+        if (update.state !== "UPDATE") return;
+        lastUpdateState = update.updateState;
+        var visible = !!update.version && /^(available|downloading|ready|failed)$/.test(update.updateState);
+        var text = "更新至 " + update.version;
+        if (update.updateState === "downloading") text = "下载中…";
+        else if (update.updateState === "ready") text = "安装更新";
+        else if (update.updateState === "failed") text = "重试下载";
+        var enabled = !pendingId && update.updateState !== "downloading" && update.updateState !== "checking";
+        if (updateButton.visible !== visible) updateButton.visible = visible;
+        if (updateButton.text !== text) updateButton.text = text;
+        if (updateButton.enabled !== enabled) updateButton.enabled = enabled;
+        var bounds = visible ? [29,53,85,73] : [29,53,177,73], previous = statusLabel.bounds;
+        if (previous[0] !== bounds[0] || previous[1] !== bounds[1] || previous[2] !== bounds[2] || previous[3] !== bounds[3])
+            statusLabel.bounds = bounds;
+        if (!watchingUpdate || pendingId) return;
+        var result = "";
+        if (update.updateState === "current") result = "没有发现更新版本";
+        else if (update.updateState === "ready") result = "新版已验证，可以安装";
+        else if (update.updateState === "failed") result = update.version ? "下载失败，可重试" : "检查更新失败，请重试";
+        if (result) {
+            watchingUpdate = false;
+            status(result, false);
+        }
+    }
+    function refreshAppearance(force) {
+        if (!ready || closed || !panelVisible()) return;
+        var stamp = now(), elapsed = stamp - lastAppearanceCheck;
+        if (!force && elapsed >= 0 && elapsed < appearanceInterval) return;
+        lastAppearanceCheck = stamp;
+        var reply;
+        try { reply = invoke("appearance"); }
+        catch (ignoredAppearance) { return; } // Keep last palette; reconnect on next event/tick, not in this tick.
+        if (reply.state === "THEME" && applyAppearance(reply)) repaint();
+        // An unavailable theme is independent of the updater's state.
+        try { reply = invoke("updateinfo"); }
+        catch (ignoredUpdate) { return; }
+        applyUpdate(reply);
+    }
+    function resumeAppearance() {
+        try { refreshAppearance(true); } catch (invalidPanel) { dispose(); }
     }
     function appearanceTick() {
         appearanceTask=0;if(closed || !ready) return;
         try {
-            var probe=panel.graphics,previous=appearance.background.join(",")+appearance.ink.join(",")+appearance.accent.join(",");
-            refreshAppearance();
-            try {
-                var update = invoke("updateinfo");
-                if (update.state === "UPDATE") {
-                    updateButton.visible = !!update.version && /^(available|downloading|ready)$/.test(update.updateState);
-                    updateButton.text = update.updateState === "downloading" ? "下载中…" : update.updateState === "ready" ? "安装更新" : "更新至 " + update.version;
-                    updateButton.enabled = !pendingId && update.updateState !== "downloading";
-                    statusLabel.bounds = updateButton.visible ? [29,53,85,73] : [29,53,177,73];
-                }
-            } catch (ignoredUpdate) { /* Old/offline components never interrupt normal AE operations. */ }
-            if(previous!==appearance.background.join(",")+appearance.ink.join(",")+appearance.accent.join(",")) repaint();
-            appearanceTask=app.scheduleTask("$.global.__XFXConsoleCNPanels.appearance("+clientId+");",500,false);
+            refreshAppearance(false);
+            // Hidden panels only check visibility, with no bridge/graphics work.
+            appearanceTask=app.scheduleTask("$.global.__XFXConsoleCNPanels.appearance("+clientId+");",appearanceInterval,false);
         } catch(invalidPanel) {dispose();}
     }
     function schedulePoll() {
@@ -174,7 +229,7 @@
         if (!isFinite(taskId) || taskId <= 0) throw Error("无法安排结果检查，操作已取消，请重试。");
     }
     function clearPending() {
-        pendingId = 0; taskId = 0;
+        pendingId = 0; taskId = 0; pendingCommand = "";
         setEnabled(ready && !closed);
     }
     function poll() {
@@ -184,7 +239,7 @@
             var reply = invoke("requeststatus", pendingId);
             if (reply.id !== pendingId) throw Error("原生插件的请求编号不匹配。");
             if (reply.state === "PENDING") {
-                repaint();
+                // Unchanged status is not a paint event; do not redraw five controls at 10 Hz.
                 if ((new Date()).getTime() - pendingSince > 30000) {
                     var cancellation = invoke("cancel", pendingId);
                     if (cancellation.code !== "running") {
@@ -196,9 +251,19 @@
                 }
                 schedulePoll(); return;
             }
+            var completedCommand = pendingCommand;
+            pendingCommand = "";
             clearPending();
-            if (reply.state !== "OK" && reply.code !== "cancelled") showError(reply.message || "操作失败，请重试。");
-            else status(reply.code === "cancelled" ? "操作已取消" : (reply.message || "操作已完成"),reply.state === "OK");
+            var isUpdate = completedCommand === "update" || completedCommand === "checkupdate" || completedCommand === "logo";
+            if (isUpdate && reply.state === "OK" && reply.count === 1) {
+                watchingUpdate = true;
+                status(reply.message || "正在后台更新…", false);
+                try { applyUpdate(invoke("updateinfo")); } catch (ignoredUpdate) { /* Retry on the next visible idle tick. */ }
+            } else if (reply.state !== "OK" && reply.code !== "cancelled" && completedCommand !== "update" && completedCommand !== "checkupdate") {
+                showError(reply.message || "操作失败，请重试。");
+            } else {
+                status(reply.code === "cancelled" ? "操作已取消" : (reply.message || "操作已完成"),reply.state === "OK" && !isUpdate);
+            }
         } catch (error) {
             if (pendingId) {
                 try { invoke("cancel", pendingId); } catch (ignored) {}
@@ -209,9 +274,12 @@
     function submit(command) {
         if (!ready || closed || pendingId) return;
         try {
+            refreshAppearance(true); // User action must not wait for the idle appearance timer.
             var reply = invoke(command);
             if (reply.state !== "QUEUED") { showError(reply.message || "操作没有提交，请重试。"); return; }
             pendingId = reply.id;
+            pendingCommand = command;
+            watchingUpdate = false;
             pendingSince = (new Date()).getTime();
             status("正在处理…",false);
             if (!setEnabled(false)) return;
@@ -224,6 +292,7 @@
         }
     }
     function dispose() {
+        if (closed) return true;
         closed = true;
         if(appearanceTask) {try {app.cancelTask(appearanceTask);}catch(ignoredAppearance){} appearanceTask=0;}
         if(animationTask) { try {app.cancelTask(animationTask);} catch(ignoredMotion){} }
@@ -232,6 +301,7 @@
         if (taskId) { try { app.cancelTask(taskId); } catch (ignored) {} }
         if (pendingId) { try { invoke("cancel", pendingId); } catch (ignoredAgain) {} }
         taskId = 0; pendingId = 0;
+        releaseLibrary();
         delete registry.clients[clientId];
         return true;
     }
@@ -285,7 +355,7 @@
             gear.push(gear[0]);line(gear);circle(-2.75,-2.75,5.5);
         } else {circle(-8.25,-8.25,16.5);line([[0,-1],[0,5]]);rectangle(-.5,-5,1,1);}
     }
-    function drawIcon(index,state) { refreshAppearance(); paintIcon(this.graphics,index,state,0,0); }
+    function drawIcon(index,state) { paintIcon(this.graphics,index,state,0,0); }
     function addButton(index) {
         var x=positions[index];
         var button=toolbar.add("iconbutton",[x,0,x+40,40],undefined,{style:"toolbutton"});
@@ -302,7 +372,6 @@
     }
     for (var index = 0; index < commands.length; ++index) addButton(index);
     panel.onDraw = function () {
-        refreshAppearance();
         var g = this.graphics;
         var brush = g.newBrush(g.BrushType.SOLID_COLOR, appearance.background);
         var width = this.size && this.size.length ? this.size[0] : 182;
@@ -326,6 +395,10 @@
     };
     registry.clients[clientId] = {poll:poll,animate:animate,dismiss:dismiss,appearance:appearanceTick};
     panel.onClose = dispose;
+    panel.onShow = panel.onActivate = resumeAppearance;
+    panel.addEventListener("mouseover", function () {
+        try { refreshAppearance(false); } catch (invalidPanel) { dispose(); }
+    });
     panel.onResizing = panel.onResize = function () { toolbar.bounds = [5, 8, 177, 48]; repaint(); };
     panel.layout.layout(true);
     panel.onResize();

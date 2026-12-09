@@ -101,6 +101,42 @@ static void release_filter() {
     auto both = release("1.0.28"); both.pop_back(); both += "," + release().substr(1);
     require(checked(both).version == "1.0.28", "choose highest stable product version, not array order");
 }
+static void shared_repo_latest() {
+    for (const auto* tag : {"v1.5.71", "framefit-v9.0.0", "v9.0.0"}) {
+        unsigned calls = 0;
+        ud::testing_open = [tag, &calls](const std::string& url) {
+            ++calls;
+            if (url.rfind(ud::latest_url + "?cb=", 0) == 0) return bytes({}, 302, ud::tag_prefix + tag);
+            if (url == api) return bytes(release("1.5.73"));
+            throw std::runtime_error("must not request assets from ambiguous latest tag");
+        };
+        Temp t; xfx::UpdateClient c("1.5.72", t.root / "cache");
+        require(c.check(), "start shared repo release check");
+        const auto s = settle(c);
+        require(calls == 2 && s.state == UpdateInfo::Available && s.version == "1.5.73",
+            "repository-wide generic/other product latest must not hide the correct upgrade");
+    }
+}
+static void web_product_latest() {
+    const auto expected = "EffectConsoleInstaller-1.5.73.exe";
+    const auto base = ud::asset_prefix + "effect-console-v1.5.73/";
+    unsigned api_calls = 0;
+    ud::testing_open = [&](const std::string& url) {
+        if (url.rfind(ud::latest_url + "?cb=", 0) == 0) return bytes({}, 302, ud::tag_prefix + "effect-console-v1.5.73");
+        if (url == base + "SHA256SUMS.txt") return bytes(hash + "  " + expected + "\n");
+        if (url == base + expected) return bytes("abc");
+        ++api_calls; return bytes({}, 429);
+    };
+    Temp t; xfx::UpdateClient c("1.5.72", t.root / "cache");
+    require(c.check() && settle(c).version == "1.5.73", "web discovers formal newer product without REST quota");
+    require(c.download() && settle(c).state == UpdateInfo::Ready && api_calls == 0,
+        "web-discovered package is still hash-verified");
+    for (const auto* installed : {"1.5.73", "1.5.74"}) {
+        xfx::UpdateClient same_or_newer(installed, t.root / "cache");
+        require(same_or_newer.check() && settle(same_or_newer).state == UpdateInfo::Current && api_calls == 0,
+            "equal/older formal product latest does not use REST quota or offer a downgrade");
+    }
+}
 static void strict_json() {
     for (const auto& text : {release() + "x", changed(release(), "\"draft\":false", "\"draft\":false,\"draft\":true"), changed(release(), "\"size\":3", "\"size\":3.0"), changed(release(), "Notes \\u4e2d\\u6587", "\\ud800"), changed(release(), "\"draft\":false", "\"draft\":0"), std::string("[") + std::string(60, '[') + std::string(60, ']') + "]"})
         require(checked(text).state == UpdateInfo::Failed, "malformed or ambiguous JSON rejected");
@@ -128,7 +164,11 @@ static void launch_lease() {
     metadata(release()); Temp t; xfx::UpdateClient c("1.0.26", t.root / "cache");
     c.check(); settle(c); c.download(); auto info = settle(c);
     require(info.state == UpdateInfo::Ready, "seed launch lease");
-    auto lease = c.lock_ready_installer(); require(bool(lease), "verified installer must have a live lease");
+    bool stale_blocked = false;
+    try { c.lock_ready_installer(info.installer.parent_path() / "stale.exe"); }
+    catch (const std::exception&) { stale_blocked = true; }
+    require(stale_blocked && c.status().state == UpdateInfo::Ready, "stale selection rejected without invalidating the actual installer");
+    auto lease = c.lock_ready_installer(info.installer); require(bool(lease), "verified installer must have a live lease");
     HANDLE writer = CreateFileW(info.installer.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
     if (writer != INVALID_HANDLE_VALUE) CloseHandle(writer);
     require(writer == INVALID_HANDLE_VALUE, "verified launch lease must block installer writes");
@@ -137,8 +177,13 @@ static void launch_lease() {
     lease.reset();
     { std::ofstream file(info.installer, std::ios::binary); file << "bad"; }
     bool blocked = false;
-    try { c.lock_ready_installer(); } catch (const std::exception&) { blocked = true; }
+    try { c.lock_ready_installer(info.installer); } catch (const std::exception&) { blocked = true; }
     require(blocked, "bytes modified after download must never be launched");
+    auto failed = c.status();
+    require(failed.state == UpdateInfo::Failed && failed.failure == UpdateInfo::DownloadFailure &&
+        failed.version == info.version && failed.installer.empty(), "revalidation failure revokes Ready and exposes correct retry phase");
+    require(c.download() && settle(c).state == UpdateInfo::Failed && read_bytes(info.installer) == "bad",
+        "retry cannot replace a conflicting original or promote it to Ready");
 }
 static void failure_preserves_original() {
     metadata(release()); Temp t; fs::path final;
@@ -150,6 +195,30 @@ static void failure_preserves_original() {
     // A corrupt stream in a fresh cache must not publish anything.
     xfx::UpdateClient bad("1.0.26", t.root / "bad-cache"); bad.check(); settle(bad); bad.download(); require(settle(bad).state == UpdateInfo::Failed, "hash mismatch refused");
     require(fs::is_empty(t.root / "bad-cache"), "hash failure cleans temporary file");
+}
+static void retry_failed_phases() {
+    Temp t;
+    unsigned checks = 0, transfers = 0;
+    ud::testing_open = [&](const std::string& url) {
+        if (url == api) return ++checks == 1 ? bytes({}, 429) : bytes(release());
+        if (url == asset) return ++transfers == 1 ? bytes("bad") : bytes("abc");
+        return bytes({}, 404);
+    };
+    xfx::UpdateClient c("1.0.26", t.root / "cache");
+    require(!c.download() && c.check(), "only a check can start from idle");
+    const auto check_failed = settle(c);
+    require(check_failed.state == UpdateInfo::Failed && check_failed.failure == UpdateInfo::CheckFailure &&
+        check_failed.version.empty() && check_failed.installer.empty() && !check_failed.message.empty(), "failed check has no usable candidate");
+    require(!c.download() && checks == 1 && transfers == 0, "cannot download after a failed check");
+    require(c.check() && settle(c).state == UpdateInfo::Available, "explicit check retry starts immediately");
+    require(c.download(), "verified candidate download starts");
+    const auto download_failed = settle(c);
+    require(download_failed.state == UpdateInfo::Failed && download_failed.failure == UpdateInfo::DownloadFailure &&
+        download_failed.version == "1.0.27" && download_failed.installer.empty(), "failed download retains only the retryable candidate");
+    require(c.download(), "explicit download retry starts without a second check");
+    const auto ready = settle(c);
+    require(ready.state == UpdateInfo::Ready && ready.failure == UpdateInfo::NoFailure &&
+        checks == 2 && transfers == 2 && read_bytes(ready.installer) == "abc", "retry verifies exact bytes and clears prior failure");
 }
 static void download_bounds() {
     for (auto mode : {0, 1, 2, 3}) {
@@ -269,7 +338,7 @@ static void async_worker() {
     ud::testing_open = [wait](const std::string&) { wait.wait(); return bytes(release()); };
     Temp t; auto c = std::make_unique<xfx::UpdateClient>("1.0.26", t.root / "cache"); auto start = std::chrono::steady_clock::now(); c->check();
     const bool returned = std::chrono::steady_clock::now() - start < 100ms && c->status().state == UpdateInfo::Checking;
-    c->check(); c->download(); const bool ignored = c->status().state == UpdateInfo::Checking;
+    const bool ignored = !c->check() && !c->download() && c->status().state == UpdateInfo::Checking;
     gate->set_value(); require(returned, "check must not block UI"); require(ignored, "busy operations ignored"); require(settle(*c).state == UpdateInfo::Available, "async check completion");
     c.reset();
 }
@@ -302,7 +371,7 @@ static void shutdown_cancels_request() {
 }
 int main() {
     unsigned failures = 0, total = 0;
-    const std::pair<const char*, void(*)()> tests[] = {{"official available", available}, {"strict numeric versions", versions}, {"release filtering", release_filter}, {"strict limited JSON", strict_json}, {"digest fail-closed", digest_rules}, {"official URL allowlist", url_rules}, {"verified download", download_ok}, {"verified launch lease", launch_lease}, {"failure preserves originals", failure_preserves_original}, {"response/download limits", download_bounds}, {"HTTP/redirect controls", statuses_redirects}, {"SHA256SUMS fallback", sums_fallback}, {"SUMS metadata size", sums_metadata_size}, {"cache leaf ACL/hardlink", cache_leaf_safety}, {"cache directory mutation lock", directory_mutation_lock}, {"publish conflict preserves original", publish_conflict_preserves_file}, {"cache path safety", paths}, {"nonblocking owned worker", async_worker}, {"async download/destructor join", async_download_and_join}, {"terminal next-operation race", terminal_allows_next_operation}, {"shutdown cancels request", shutdown_cancels_request}};
+    const std::pair<const char*, void(*)()> tests[] = {{"official available", available}, {"strict numeric versions", versions}, {"release filtering", release_filter}, {"shared repository latest", shared_repo_latest}, {"formal web latest and checksum", web_product_latest}, {"strict limited JSON", strict_json}, {"digest fail-closed", digest_rules}, {"official URL allowlist", url_rules}, {"verified download", download_ok}, {"verified launch lease", launch_lease}, {"failure preserves originals", failure_preserves_original}, {"phase-specific safe retry", retry_failed_phases}, {"response/download limits", download_bounds}, {"HTTP/redirect controls", statuses_redirects}, {"SHA256SUMS fallback", sums_fallback}, {"SUMS metadata size", sums_metadata_size}, {"cache leaf ACL/hardlink", cache_leaf_safety}, {"cache directory mutation lock", directory_mutation_lock}, {"publish conflict preserves original", publish_conflict_preserves_file}, {"cache path safety", paths}, {"nonblocking owned worker", async_worker}, {"async download/destructor join", async_download_and_join}, {"terminal next-operation race", terminal_allows_next_operation}, {"shutdown cancels request", shutdown_cancels_request}};
     for (auto [name, fn] : tests) { ++total; try { fn(); std::cout << "PASS " << name << '\n'; } catch (const std::exception& e) { ++failures; std::cerr << "FAIL " << name << ": " << e.what() << '\n'; } }
     ud::testing_open = {};
     std::cout << total - failures << '/' << total << " update client groups passed (offline fixtures only)\n"; return failures ? 1 : 0;

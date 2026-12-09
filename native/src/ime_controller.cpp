@@ -38,16 +38,20 @@ bool ImeController::enable_english_mode() {
     // Some TSF-backed Chinese IMEs accept an alphanumeric conversion value
     // without closing their composition mode. Close the IME explicitly and
     // read its actual state rather than trusting either setter's return value.
-    changed_ = true;
-    if (target_.has_conversion) {
-        const DWORD conversion = target_.conversion &
-            ~(IME_CMODE_NATIVE | IME_CMODE_FULLSHAPE | IME_CMODE_KATAKANA);
-        ImmSetConversionStatus(context, conversion, target_.sentence);
+    if(target_.has_conversion) {
+        const DWORD wanted=target_.conversion & ~(IME_CMODE_NATIVE|IME_CMODE_FULLSHAPE|IME_CMODE_KATAKANA);
+        DWORD current=0,sentence=0;
+        if(!ImmGetConversionStatus(context,&current,&sentence) || current!=wanted || sentence!=target_.sentence) {
+            changed_=true;ImmSetConversionStatus(context,wanted,target_.sentence);
+        }
     }
-    ImmSetOpenStatus(context, FALSE);
+    if(ImmGetOpenStatus(context)!=FALSE){changed_=true;ImmSetOpenStatus(context,FALSE);}
     const bool english = ImmGetOpenStatus(context) == FALSE;
     ImmReleaseContext(target_.window, context);
-    if (!english) restore();
+    // Even when already English, the user may switch IME while the palette is open.
+    // A successful session still owes restoration of the original host state.
+    if(english)changed_=true;
+    else restore();
     return english;
 }
 
@@ -55,9 +59,11 @@ bool ImeController::restore_state(const InputState& state) {
     if (!state.valid || !IsWindow(state.window)) return true;
     HIMC context = ImmGetContext(state.window);
     if (!context) return false;
-    if (state.has_conversion)
-        ImmSetConversionStatus(context, state.conversion, state.sentence);
-    ImmSetOpenStatus(context, state.open ? TRUE : FALSE);
+    DWORD before_conversion=0,before_sentence=0;
+    if(state.has_conversion && (!ImmGetConversionStatus(context,&before_conversion,&before_sentence) ||
+       before_conversion!=state.conversion || before_sentence!=state.sentence))
+        ImmSetConversionStatus(context,state.conversion,state.sentence);
+    if((ImmGetOpenStatus(context)!=FALSE)!=state.open)ImmSetOpenStatus(context,state.open?TRUE:FALSE);
     DWORD conversion = 0, sentence = 0;
     const bool restored = (ImmGetOpenStatus(context) != FALSE) == state.open &&
         (!state.has_conversion || (ImmGetConversionStatus(context, &conversion, &sentence) &&
@@ -70,14 +76,17 @@ bool ImeController::enable_chinese_mode() {
     if (!captured_ || !IsWindow(target_.window)) return false;
     HIMC context = ImmGetContext(target_.window);
     if (!context) return false;
-    changed_ = true;
-    DWORD conversion = target_.has_conversion ? target_.conversion : 0;
-    conversion |= IME_CMODE_NATIVE;
-    if (target_.has_conversion) ImmSetConversionStatus(context, conversion, target_.sentence);
-    ImmSetOpenStatus(context, TRUE);
+    if(target_.has_conversion) {
+        const DWORD wanted=target_.conversion|IME_CMODE_NATIVE;DWORD current=0,sentence=0;
+        if(!ImmGetConversionStatus(context,&current,&sentence) || current!=wanted || sentence!=target_.sentence) {
+            changed_=true;ImmSetConversionStatus(context,wanted,target_.sentence);
+        }
+    }
+    if(ImmGetOpenStatus(context)==FALSE){changed_=true;ImmSetOpenStatus(context,TRUE);}
     const bool chinese = ImmGetOpenStatus(context) != FALSE;
     ImmReleaseContext(target_.window, context);
-    if (!chinese) restore();
+    if(chinese)changed_=true; // restoration remains required even if setters were skipped
+    else restore();
     return chinese;
 }
 
@@ -85,7 +94,7 @@ bool ImeController::commit_english() {
     if (!captured_ || !IsWindow(target_.window)) return true;
     HIMC context = ImmGetContext(target_.window);
     if (!context) return false;
-    ImmSetOpenStatus(context, FALSE);
+    if(ImmGetOpenStatus(context)!=FALSE)ImmSetOpenStatus(context,FALSE);
     const bool english = ImmGetOpenStatus(context) == FALSE;
     ImmReleaseContext(target_.window, context);
     if (!english) return false;
@@ -100,9 +109,9 @@ bool ImeController::commit_chinese() {
     HIMC context = ImmGetContext(target_.window);
     if (!context) return false;
     DWORD conversion = 0, sentence = 0;
-    if (ImmGetConversionStatus(context, &conversion, &sentence))
-        ImmSetConversionStatus(context, conversion | IME_CMODE_NATIVE, sentence);
-    ImmSetOpenStatus(context, TRUE);
+    if(ImmGetConversionStatus(context,&conversion,&sentence) && !(conversion&IME_CMODE_NATIVE))
+        ImmSetConversionStatus(context,conversion|IME_CMODE_NATIVE,sentence);
+    if(ImmGetOpenStatus(context)==FALSE)ImmSetOpenStatus(context,TRUE);
     const bool chinese = ImmGetOpenStatus(context) != FALSE;
     ImmReleaseContext(target_.window, context);
     if (!chinese) return false;

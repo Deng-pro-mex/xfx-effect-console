@@ -133,7 +133,9 @@ static UINT probe_draw(HWND owner, const Row& row, const MENUITEMINFOW& item, Te
     } else if (!(row.state & MFS_DISABLED)) {
         draw.itemState |= ODS_SELECTED;
         SendMessageW(owner, WM_DRAWITEM, 0, reinterpret_cast<LPARAM>(&draw));
-        require(GetPixel(dc, 9, 9) == colors.selected, "selected item did not use theme selection color");
+        require(GetPixel(dc,9,9)==colors.surface,"rounded selected item painted a square corner");
+        require(GetPixel(dc,draw.rcItem.left+MulDiv(5,GetDpiForWindow(owner),96),
+            (draw.rcItem.top+draw.rcItem.bottom)/2)==colors.selected,"selected item interior did not use theme selection color");
     } else {
         bool disabled_text_found = false;
         for (int y = draw.rcItem.top; y < draw.rcItem.bottom; ++y)

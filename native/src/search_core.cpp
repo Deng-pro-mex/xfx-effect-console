@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <iterator>
 #include <limits>
+#include <optional>
 #include <string_view>
 #include <utility>
 #include <unordered_map>
@@ -225,6 +226,60 @@ std::string canonical_effect_key(std::string_view value) {
     return result;
 }
 
+struct IndexedDisplayCleanup {
+    const DisplayLabelCleanup* rule;
+    std::string match_key;
+    std::string english_key;
+    std::wstring display_key;
+};
+
+const std::vector<IndexedDisplayCleanup>& display_cleanup_index() {
+    static const auto index = [] {
+        std::vector<IndexedDisplayCleanup> rules;
+        rules.reserve(std::size(kDisplayLabelCleanups));
+        for (const auto& rule : kDisplayLabelCleanups) {
+            IndexedDisplayCleanup indexed{&rule, {}, {}, {}};
+            if (*rule.match_name) indexed.match_key = canonical_effect_key(rule.match_name);
+            else {
+                indexed.english_key = canonical_effect_key(rule.english_name);
+                indexed.display_key = normalize_utf8(rule.english_name);
+            }
+            rules.push_back(std::move(indexed));
+        }
+        return rules;
+    }();
+    return index;
+}
+
+void apply_display_cleanup(CatalogItem& item) {
+    if (item.item_type != L"effect") return;
+    // Most labels are already current. Test the exact old label before any
+    // identity conversion, and normalize each item field at most once if needed.
+    std::optional<std::string> match_key, english_key;
+    std::optional<std::wstring> display_key;
+    for (const auto& indexed : display_cleanup_index()) {
+        const auto& rule = *indexed.rule;
+        if (item.translated_name != rule.previous) continue;
+        bool identity = false;
+        if (*rule.match_name) {
+            if (!match_key) match_key = canonical_effect_key(item.match_name);
+            identity = *match_key == indexed.match_key;
+        } else {
+            if (!english_key) english_key = canonical_effect_key(item.english_name);
+            identity = *english_key == indexed.english_key;
+            if (!identity) {
+                if (!display_key) display_key = normalize_wide(item.display_name);
+                identity = *display_key == indexed.display_key;
+            }
+        }
+        if (!identity) continue;
+        if (std::find(item.aliases.begin(), item.aliases.end(), rule.previous) == item.aliases.end())
+            item.aliases.emplace_back(rule.previous);
+        item.translated_name = rule.replacement;
+        break;
+    }
+}
+
 struct TranslationIndex {
     std::unordered_map<std::string, const search_data::EffectTranslation*> match;
     std::unordered_map<std::string, const search_data::EffectTranslation*> english;
@@ -326,17 +381,7 @@ void enrich_catalog_item(CatalogItem& item) {
     // Repair only the exact previously shipped redundant labels. This also
     // covers a legacy dictionary shadowing the updated defaults, without
     // rewriting personal files or guessing at arbitrary user/brand names.
-    if (item.item_type == L"effect") for (const auto& rule : kDisplayLabelCleanups) {
-        const bool identity = *rule.match_name ?
-            canonical_effect_key(item.match_name) == canonical_effect_key(rule.match_name) :
-            (canonical_effect_key(item.english_name) == canonical_effect_key(rule.english_name) ||
-             normalize_wide(item.display_name) == normalize_wide(decode_utf8(rule.english_name)));
-        if (!identity || item.translated_name != rule.previous) continue;
-        if (std::find(item.aliases.begin(),item.aliases.end(),rule.previous)==item.aliases.end())
-            item.aliases.emplace_back(rule.previous);
-        item.translated_name=rule.replacement;
-        break;
-    }
+    apply_display_cleanup(item);
     if (item.display_name.empty()) item.display_name = catalog_display_name(item);
     item.pinyin_full_variants.clear();
     item.pinyin_initial_variants.clear();
@@ -369,13 +414,23 @@ std::wstring bilingual_effect_label(const std::wstring& english_name, const std:
     return english_name + L"\uFF08" + translated_name + L"\uFF09";
 }
 
-std::vector<SearchResult> SearchEngine::search(const std::wstring& query) const {
+std::vector<SearchCandidate> SearchEngine::search_candidates(const std::wstring& query) const {
     const auto normalized_query = normalize_wide(query);
-    std::vector<SearchResult> results;
-    for (const auto& indexed : items_) {
+    std::vector<SearchCandidate> candidates;
+    candidates.reserve(items_.size());
+    for (size_t index = 0; index < items_.size(); ++index) {
+        const auto& indexed = items_[index];
         const int score = score_item(indexed, normalized_query);
-        if (score != std::numeric_limits<int>::max()) results.push_back({indexed.item, score});
+        if (score != std::numeric_limits<int>::max()) candidates.push_back({&indexed.item, score, index});
     }
+    return candidates;
+}
+
+std::vector<SearchResult> SearchEngine::search(const std::wstring& query) const {
+    const auto candidates = search_candidates(query);
+    std::vector<SearchResult> results;
+    results.reserve(candidates.size());
+    for (const auto& candidate : candidates) results.push_back({*candidate.item, candidate.score});
     std::sort(results.begin(), results.end(), [](const SearchResult& left, const SearchResult& right) {
         if (left.score != right.score) return left.score < right.score;
         return left.item.display_name < right.item.display_name;

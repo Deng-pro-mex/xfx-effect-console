@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <string>
 #include <vector>
 
@@ -24,6 +25,8 @@ struct CatalogItem {
     std::wstring host_category;
     // Explicit legacy/user dictionary translations remain visible on localized hosts.
     bool translated_name_custom = false;
+    // 身份相同但标签/别名/预设路径变化时也必须刷新展示。
+    bool operator==(const CatalogItem&) const = default;
 };
 
 struct SearchResult {
@@ -31,10 +34,21 @@ struct SearchResult {
     int score = 0;
 };
 
+// Lightweight matches borrow the engine's immutable catalog; no CatalogItem copies.
+struct SearchCandidate {
+    const CatalogItem* item = nullptr;
+    int score = 0;
+    std::size_t index = 0;
+};
+
 class SearchEngine {
 public:
     explicit SearchEngine(std::vector<CatalogItem> items);
     std::vector<SearchResult> search(const std::wstring& query) const;
+    // Catalog/index order, intentionally unsorted so the UI can filter/rank once.
+    // Pointers survive subsequent const searches, but not destruction, replacement,
+    // assignment or moving of this engine. Do not retain them across a catalog rebuild.
+    std::vector<SearchCandidate> search_candidates(const std::wstring& query) const;
 
     struct IndexedField {
         std::wstring value;

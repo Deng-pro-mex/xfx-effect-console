@@ -36,11 +36,25 @@ static void check_filter_background_transitions(const fs::path& artifacts={}) {
     g_state->base_catalog=catalog;rebuild_customized_catalog();
     SetWindowTextW(g_state->search,L"");pump();
     const auto transition=[&](int selection){
-        // Deliberately corrupt parent-owned visible pixels. A completed layout
-        // transaction must repaint all exposed gaps, not only the LISTBOX.
-        HDC dc=GetDC(g_state->window);RECT r{};GetClientRect(g_state->window,&r);
-        HBRUSH poison=CreateSolidBrush(RGB(241,11,173));
-        FillRect(dc,&r,poison);DeleteObject(poison);ReleaseDC(g_state->window,dc);
+        pump();
+        const int rows=selection==3?static_cast<int>(g_state->settings.favorites.size()):8;
+        const int strip=g_state->settings.show_slot_row?kSlotRowHeight:0;
+        const int expected_height=ui_px(56+rows*kResultHeight+strip+kSlotStripRowHeight+
+            kLayerStyleRowHeight+22);
+        RECT previous_client{};GetClientRect(g_state->window,&previous_client);
+        const bool geometry_changes=previous_client.bottom!=expected_height ||
+            (GetWindowLongPtrW(g_state->results,GWL_STYLE)&LBS_MULTICOLUMN)!=0;
+        const auto searches=g_test_search_count,layouts=g_test_layout_count;
+        const auto paints=g_test_window_paint_count,erases=g_test_window_erase_count;
+        const auto recreates=g_test_list_recreate_count;
+        // Poison only when real geometry changes expose parent-owned gaps. A
+        // content-only filter change must NOT repaint the parent to repair pixels
+        // this test arbitrarily corrupted outside the LISTBOX.
+        if(geometry_changes){
+            HDC dc=GetDC(g_state->window);
+            HBRUSH poison=CreateSolidBrush(RGB(241,11,173));
+            FillRect(dc,&previous_client,poison);DeleteObject(poison);ReleaseDC(g_state->window,dc);
+        }
         SendMessageW(g_state->filter,CB_SETCURSEL,selection,0);
         SendMessageW(g_state->window,WM_COMMAND,MAKEWPARAM(kFilterId,CBN_SELCHANGE),reinterpret_cast<LPARAM>(g_state->filter));
         pump();GdiFlush();
@@ -55,7 +69,7 @@ static void check_filter_background_transitions(const fs::path& artifacts={}) {
             {client.right/2,style.bottom+ui_px(1)},
             {client.right/2,client.bottom-2},
             {ui_px(3),(status.top+status.bottom)/2}};
-        dc=GetDC(g_state->window);
+        HDC dc=GetDC(g_state->window);
         bool good=true;
         for(auto point:samples){
             const auto actual=GetPixel(dc,point.x,point.y);
@@ -72,17 +86,24 @@ static void check_filter_background_transitions(const fs::path& artifacts={}) {
             std::wstring(g_state->settings.theme_mode==xfx::ThemeMode::Light?L"light-":L"dark-")+std::to_wstring(selection)+L".png"));
         assert(good && "Filter resize failed to repaint parent footer/gaps before a forced repaint");
         RECT window{};GetWindowRect(g_state->window,&window);
-        const int rows=selection==3?static_cast<int>(g_state->settings.favorites.size()):8;
-        const int strip=g_state->settings.show_slot_row?kSlotRowHeight:0;
-        // With results on screen both bound-slot rows are shown, so the strip is counted
-        // twice: the fixed first strip plus the optional second one.
-        assert(client.bottom==ui_px(56+rows*kResultHeight+strip+kSlotStripRowHeight+
-            kLayerStyleRowHeight+22));
+        // Both visible slot strips remain in the geometry budget.
+        assert(client.bottom==expected_height);
         assert(window.bottom-window.top==client.bottom);
+        assert(g_test_search_count==searches+1);
+        if(geometry_changes){
+            assert(g_test_layout_count==layouts+1);
+            assert(g_test_window_paint_count>paints);
+        }else{
+            assert(g_test_layout_count==layouts);
+            assert(g_test_window_paint_count==paints && g_test_window_erase_count==erases);
+            assert(g_test_list_recreate_count==recreates);
+            assert(!GetUpdateRect(g_state->window,nullptr,FALSE));
+        }
     };
     for(auto mode:{xfx::ThemeMode::Dark,xfx::ThemeMode::Light}){
         set_theme_mode(mode);
-        for(int selection:{1,3,2,3,4,3,1,3})transition(selection);
+        // Effects -> Presets -> Recent also exercises equal-height content-only transitions.
+        for(int selection:{1,2,4,1,3,2,3,4,3,1,3})transition(selection);
         g_state->settings.favorites.push_back(item_key(catalog[2]));transition(3);
         g_state->settings.favorites.pop_back();transition(3);
         g_state->settings.favorites.push_back(item_key(catalog[2]));transition(3);

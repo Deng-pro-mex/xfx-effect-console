@@ -46,6 +46,8 @@ public:
     std::string submit(BridgeCommand command, int slot = -1);
     std::string cancel(std::uint64_t id);
     std::optional<BridgeRequest> take_request();
+    // Internal idle scheduling hint; external protocol/version is unchanged.
+    bool has_pending_requests() const noexcept;
     bool complete(std::uint64_t id, BridgeCompletion result);
 private:
     enum class State { Queued, Running, Complete };
