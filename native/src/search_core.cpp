@@ -320,11 +320,10 @@ void apply_known_translation(CatalogItem& item) {
 }
 
 int field_score(const std::wstring& value, const std::wstring& query, int exact, int prefix, int contains) {
-    if (value.empty()) return std::numeric_limits<int>::max();
-    if (value == query) return exact;
-    if (value.starts_with(query)) return prefix;
-    if (value.find(query) != std::wstring::npos) return contains;
-    return std::numeric_limits<int>::max();
+    const auto position = value.find(query);
+    if (position == std::wstring::npos) return std::numeric_limits<int>::max();
+    if (position != 0) return contains;
+    return value.size() == query.size() ? exact : prefix;
 }
 
 SearchEngine::IndexedField indexed_wide_field(const std::wstring& value,
@@ -339,6 +338,15 @@ SearchEngine::IndexedField indexed_utf8_field(const std::string& value,
 
 void append_indexed_field(std::vector<SearchEngine::IndexedField>& fields,
                           SearchEngine::IndexedField field) {
+    // English/display names and the first pinyin variant often normalize alike.
+    if (field.value.empty()) return;
+    for (auto& existing : fields) {
+        if (existing.value != field.value) continue;
+        existing.exact = std::min(existing.exact, field.exact);
+        existing.prefix = std::min(existing.prefix, field.prefix);
+        existing.contains = std::min(existing.contains, field.contains);
+        return;
+    }
     fields.push_back(std::move(field));
 }
 
@@ -368,6 +376,7 @@ int score_item(const SearchEngine::IndexedItem& item, const std::wstring& query)
     if (query.empty()) return 1000;
     int best = std::numeric_limits<int>::max();
     for (const auto& field : item.fields) {
+        if (field.exact >= best) continue; // exact <= prefix <= contains for every field
         best = std::min(best, field_score(field.value, query,
                                           field.exact, field.prefix, field.contains));
     }
@@ -414,8 +423,12 @@ std::wstring bilingual_effect_label(const std::wstring& english_name, const std:
     return english_name + L"\uFF08" + translated_name + L"\uFF09";
 }
 
+std::wstring SearchEngine::normalize_query(const std::wstring& query) {
+    return normalize_wide(query);
+}
+
 std::vector<SearchCandidate> SearchEngine::search_candidates(const std::wstring& query) const {
-    const auto normalized_query = normalize_wide(query);
+    const auto normalized_query = normalize_query(query);
     std::vector<SearchCandidate> candidates;
     candidates.reserve(items_.size());
     for (size_t index = 0; index < items_.size(); ++index) {

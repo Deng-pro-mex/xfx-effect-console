@@ -58,10 +58,10 @@ int main() {
     });
     test("Unicode capture directory survives import and export", [&] {
         const auto path = root / L"capture-location.ini";
-        put(path, u8"CaptureDirectory=E:\\中文快照🎬\\测试=目录\r\nLightTheme=1\r\n");
+        put(path, "CaptureDirectory=E:\\中文快照🎬\\测试=目录\r\nLightTheme=1\r\n");
         xfx::SettingsStore::save(path, xfx::SettingsStore::load(path));
         const auto raw = bytes(path);
-        require(raw.find(u8"CaptureDirectory=E:\\中文快照🎬\\测试=目录\r\n") != std::string::npos,
+        require(raw.find("CaptureDirectory=E:\\中文快照🎬\\测试=目录\r\n") != std::string::npos,
                 "capture directory was discarded or lost Unicode");
         require(raw.substr(0, 3) == "\xEF\xBB\xBF", "capture directory export must use UTF-8 BOM");
         require(xfx::SettingsStore::load(path).light_theme, "directory export changed theme");
@@ -167,7 +167,7 @@ int main() {
         require(!xfx::Settings{}.light_theme, "new settings must default to dark");
         require(!xfx::SettingsStore::load(root / L"missing-theme.ini").light_theme, "missing file must default to dark");
         const auto path = root / L"old-theme.ini";
-        put(path, u8"Favorite=P:D:\\旧预设.ffx\r\nAutoClose=0\r\n");
+        put(path, "Favorite=P:D:\\旧预设.ffx\r\nAutoClose=0\r\n");
         const auto loaded = xfx::SettingsStore::load(path);
         require(!loaded.light_theme && !loaded.auto_close, "old config changed default theme or other options");
     });
@@ -200,7 +200,7 @@ int main() {
     });
     test("reads UTF-8 without BOM and CRLF", [&] {
         const auto path = root / L"utf8.ini";
-        put(path, u8"UseEnglishMode=1\r\nFixedWindow=1\r\nAutoClose=0\r\nFavorite=P:D:\\预设🌟.ffx\r\nSlot1=P:D:\\中文.ffx\r\n");
+        put(path, "UseEnglishMode=1\r\nFixedWindow=1\r\nAutoClose=0\r\nFavorite=P:D:\\预设🌟.ffx\r\nSlot1=P:D:\\中文.ffx\r\n");
         const auto loaded = xfx::SettingsStore::load(path);
         require(loaded.favorites == std::vector<std::wstring>{L"P:D:\\预设🌟.ffx"}, "UTF-8 input decoded incorrectly");
         require(loaded.slots[0] == L"P:D:\\中文.ffx", "CRLF left an extra carriage return");
@@ -213,7 +213,7 @@ int main() {
         settings.overrides[L"P:D:\\自定义✨.ffx"] = L"D:\\替换预设\\动画🚀.ffx";
         xfx::SettingsStore::save(path, settings);
         const auto original = bytes(path);
-        put(path, u8"Hide=E:ADBE Fill\r\nHide=P:D:\\已隐藏🙈.ffx\r\n" + original);
+        put(path, "Hide=E:ADBE Fill\r\nHide=P:D:\\已隐藏🙈.ffx\r\n" + original);
         const auto loaded = xfx::SettingsStore::load(path);
         require(loaded.overrides == settings.overrides, "override keys or paths lost");
         xfx::SettingsStore::save(path, loaded);
@@ -223,20 +223,20 @@ int main() {
     });
     test("custom alias records survive loading and saving", [&] {
         const auto path = root / L"alias-records.ini";
-        put(path, u8"Alias=ADBE Glo2\t辉光✨\r\nAlias=ADBE Glo2\t灯光扩散\r\nAlias=D:\\预设🎬.ffx\t梦幻转场\r\n");
+        put(path, "Alias=ADBE Glo2\t辉光✨\r\nAlias=ADBE Glo2\t灯光扩散\r\nAlias=D:\\预设🎬.ffx\t梦幻转场\r\n");
         xfx::SettingsStore::save(path, xfx::SettingsStore::load(path));
         const auto raw = bytes(path);
-        require(raw.find(u8"Alias=ADBE Glo2\t辉光✨\r\n") != std::string::npos, "first Unicode alias was discarded");
-        require(raw.find(u8"Alias=ADBE Glo2\t灯光扩散\r\n") != std::string::npos, "second alias was discarded");
-        require(raw.find(u8"Alias=D:\\预设🎬.ffx\t梦幻转场\r\n") != std::string::npos, "preset alias was discarded");
+        require(raw.find("Alias=ADBE Glo2\t辉光✨\r\n") != std::string::npos, "first Unicode alias was discarded");
+        require(raw.find("Alias=ADBE Glo2\t灯光扩散\r\n") != std::string::npos, "second alias was discarded");
+        require(raw.find("Alias=D:\\预设🎬.ffx\t梦幻转场\r\n") != std::string::npos, "preset alias was discarded");
     });
     test("Unicode slot label records survive loading and saving", [&] {
         const auto path = root / L"slot-label-records.ini";
-        put(path, u8"Slot1=ADBE Glo2\r\nSlotLabel1=辉光快捷键✨\r\nSlotLabel9=旅行转场🚀\r\n");
+        put(path, "Slot1=ADBE Glo2\r\nSlotLabel1=辉光快捷键✨\r\nSlotLabel9=旅行转场🚀\r\n");
         xfx::SettingsStore::save(path, xfx::SettingsStore::load(path));
         const auto raw = bytes(path);
-        require(raw.find(u8"SlotLabel1=辉光快捷键✨\r\n") != std::string::npos, "first label was discarded");
-        require(raw.find(u8"SlotLabel9=旅行转场🚀\r\n") != std::string::npos, "last label was discarded");
+        require(raw.find("SlotLabel1=辉光快捷键✨\r\n") != std::string::npos, "first label was discarded");
+        require(raw.find("SlotLabel9=旅行转场🚀\r\n") != std::string::npos, "last label was discarded");
     });
     test("custom aliases and all slot labels round trip without changing identities", [&] {
         const auto path = root / L"customizations.ini";

@@ -55,6 +55,7 @@ static void check_primary_slot_lazy_lifecycle() {
 static void check_reused_hotpath_surfaces() {
     const auto recreates=g_test_list_recreate_count;
     SendMessageW(g_state->window,WM_CLOSE,0,0);show_console();
+    ui_update_checks::place_test_window(g_state->window);
     assert(g_test_list_recreate_count==recreates); // initial list already has its real homepage style
     assert((GetWindowLongPtrW(g_state->results,GWL_STYLE)&LBS_MULTICOLUMN)!=0);
     assert(SendMessageW(g_state->results,LB_GETCOUNT,0,0)==9);
@@ -101,7 +102,9 @@ static void check_reused_hotpath_surfaces() {
     const auto controls=settings_control_targets();std::array<HWND,19> first_handles{};
     for (size_t index=0;index<controls.size();++index) first_handles[index]=*controls[index];
     assert(ensure_settings_controls(window) && g_test_settings_ensure_count==initialized);
-    SendMessageW(window,WM_COMMAND,kPreferencesId,0);pump();
+    SendMessageW(window,WM_COMMAND,kPreferencesId,0);
+    assert(g_state->settings_visible); // distinguish command failure from later messages
+    ui_update_checks::complete_visible_frame();
     assert(g_state->settings_visible);ui_update_checks::assert_settings_complete(false);
     for (size_t index=0;index<controls.size();++index) assert(*controls[index]==first_handles[index]);
     SendMessageW(window,WM_COMMAND,kPreferencesId,0);pump();
@@ -194,7 +197,9 @@ static void check_reused_hotpath_surfaces() {
     // Windows are still destroyed. Only bounded, cleared memory surfaces survive.
     for(int round=0;round<2;++round) {
         RedrawWindow(g_state->window,nullptr,nullptr,RDW_INVALIDATE|RDW_ALLCHILDREN|RDW_UPDATENOW);
-        SendMessageW(g_state->window,WM_CLOSE,0,0);show_console();pump();
+        SendMessageW(g_state->window,WM_CLOSE,0,0);show_console();
+        ui_update_checks::place_test_window(g_state->window);
+        ui_update_checks::complete_visible_frame();
     }
     const auto reopened_allocations=g_test_paint_buffer_allocations;
     const auto reopened_objects=GetGuiResources(GetCurrentProcess(),GR_GDIOBJECTS);
@@ -203,10 +208,14 @@ static void check_reused_hotpath_surfaces() {
         SendMessageW(old,WM_CLOSE,0,0);
         assert(!IsWindow(old) && !g_state->window && g_state->paint_buffers.empty());
         assert(g_state->idle_paint_buffers.size()<=kIdlePaintLimit && g_state->idle_paint_pixels<=kIdlePaintPixelLimit);
-        show_console();pump();
+        show_console();
+        ui_update_checks::place_test_window(g_state->window);
+        ui_update_checks::complete_visible_frame();
         ui_update_checks::assert_primary_slots_absent();
         assert(g_test_paint_buffer_allocations==reopened_allocations);
-        assert(GetGuiResources(GetCurrentProcess(),GR_GDIOBJECTS)<=reopened_objects+2);
+        const auto now = GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
+        if (now > reopened_objects + 2) std::cerr << "GDI reopen #" << round << ": " << reopened_objects << " -> " << now << "\n";
+        assert(now <= reopened_objects + 2);
     }
     std::cout<<"PASS cached faces/partial paints, no scans, nested borrow; 20 real close/reopens reuse bounded memory surfaces with stable GDI count\n";
 }

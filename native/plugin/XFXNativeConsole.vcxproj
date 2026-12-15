@@ -41,7 +41,7 @@
       <RuntimeLibrary>MultiThreaded</RuntimeLibrary><WarningLevel>Level3</WarningLevel><TreatWarningAsError>false</TreatWarningAsError>
       <LanguageStandard>stdcpp20</LanguageStandard><AdditionalOptions>/utf-8 /bigobj %(AdditionalOptions)</AdditionalOptions>
     </ClCompile>
-    <Link><OutputFile>$(OutDir)$(TargetName)$(TargetExt)</OutputFile><RandomizedBaseAddress>true</RandomizedBaseAddress><TargetMachine>MachineX64</TargetMachine><AdditionalDependencies>winhttp.lib;bcrypt.lib;imm32.lib;uxtheme.lib;gdiplus.lib;comdlg32.lib;comctl32.lib;ole32.lib;windowscodecs.lib;%(AdditionalDependencies)</AdditionalDependencies></Link>
+    <Link><AdditionalOptions>/PDBALTPATH:$(TargetName).pdb %(AdditionalOptions)</AdditionalOptions><OutputFile>$(OutDir)$(TargetName)$(TargetExt)</OutputFile><RandomizedBaseAddress>true</RandomizedBaseAddress><TargetMachine>MachineX64</TargetMachine><AdditionalDependencies>winhttp.lib;bcrypt.lib;imm32.lib;uxtheme.lib;gdiplus.lib;comdlg32.lib;comctl32.lib;ole32.lib;windowscodecs.lib;%(AdditionalDependencies)</AdditionalDependencies></Link>
   </ItemDefinitionGroup>
   <ItemGroup>
     <ResourceCompile Include="XFXNativeConsole_PiPL.rc" />

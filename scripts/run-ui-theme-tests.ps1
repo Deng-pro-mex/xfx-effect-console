@@ -8,7 +8,7 @@ $version = '10.0.26100.0'
 $output = Join-Path $ProjectRoot 'artifacts\ui-theme-tests'
 New-Item -ItemType Directory -Path $output -Force | Out-Null
 $binary = Join-Path $output 'ui-theme-tests.exe'
-$arguments = @('/nologo', '/utf-8', '/std:c++17', '/EHsc', '/W4', '/WX', '/DUNICODE', '/D_UNICODE',
+$arguments = @('/nologo', '/utf-8', '/std:c++20', '/EHsc', '/W4', '/WX', '/DUNICODE', '/D_UNICODE',
     "/I$msvc\include", "/I$kit\Include\$version\ucrt", "/I$kit\Include\$version\shared", "/I$kit\Include\$version\um",
     "/I$ProjectRoot\native\src", (Join-Path $ProjectRoot 'native\src\ui_theme.cpp'),
     (Join-Path $ProjectRoot 'native\tests\ui_theme_tests.cpp'), "/Fo$output\", "/Fe$binary", '/link', '/MANIFESTUAC:NO',

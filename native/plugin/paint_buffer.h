@@ -7,11 +7,14 @@ struct PaintBuffer {
     int width=0,height=0;
     bool busy=false;
     bool needs_clear=true; // survives failed SaveDC/clip setup and idle-owner handoff
+    struct Face { RECT rect; std::wstring text; };
+    std::optional<Face> face; // only static buttons and closed dropdowns
     PaintBuffer()=default;
     PaintBuffer(const PaintBuffer&)=delete;
     PaintBuffer& operator=(const PaintBuffer&)=delete;
     ~PaintBuffer(){reset();}
     void reset() {
+        face.reset();
         if(memory && original)SelectObject(memory,original);
         if(bitmap)DeleteObject(bitmap);
         if(memory)DeleteDC(memory);

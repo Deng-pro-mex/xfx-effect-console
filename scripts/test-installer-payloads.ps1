@@ -51,6 +51,15 @@ $payloads = @(
 )
 foreach ($payload in $payloads) {
     $bytes = [XfxInstallerPayloadReader]::Read($InstallerPath, $payload.Id)
+    if ($payload.Id -eq 101) {
+        # CodeView embeds an RSDS signature, a 16-byte GUID, a 4-byte age and the PDB name.
+        # Keep crash symbols usable without distributing the build machine path.
+        $image = [Text.Encoding]::ASCII.GetString($bytes)
+        if ($image -cmatch '(?s)RSDS.{20}(?:[A-Za-z]:)?[\\/]') {
+            throw 'The release AEX embeds an absolute PDB path. Use /PDBALTPATH with a basename.'
+        }
+        Write-Host 'PASS embedded AEX has no absolute CodeView symbol path'
+    }
     $algorithm = [Security.Cryptography.SHA256]::Create()
     try { $actual = ([BitConverter]::ToString($algorithm.ComputeHash($bytes))).Replace('-','') }
     finally { $algorithm.Dispose() }

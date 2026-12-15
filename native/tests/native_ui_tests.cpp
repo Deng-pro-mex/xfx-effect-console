@@ -311,7 +311,10 @@ static void check_button_hover(HWND button) {
 #include "input_cursor_checks.h"
 #include "filter_surface_checks.h"
 #include "ui_update_checks.h"
+#include "search_responsiveness_checks.h"
+#include "search_navigation_checks.h"
 #include "performance_hotpath_checks.h"
+#include "continuous_workflow_checks.h"
 
 // Drive only the reference window's real common-file dialog. Poll for readiness,
 // not a fixed sleep; retain a deadline even after submission so validation errors
@@ -327,8 +330,68 @@ static void select_ime_mode(xfx::ImeMode mode) {
     pump();
 }
 
+// Create the fixture on its own desktop before IMM, hidden helper windows or
+// worker threads initialize. No switch to that desktop; no interactive fallback.
+static int background_fixture(int argc, wchar_t** argv) {
+    if (argc != 3 && argc != 4) return 3;
+    const std::wstring check = argv[2];
+    static const std::wstring allowed[] = {
+        L"--alt-digit-without-keyboard-state", L"--search-typing-feedback", L"--slot-row-all-ways",
+        L"--continuous-workflow", L"--search-navigation", L"--tab-cycles-all-filters",
+        L"--esc-clears-before-closing", L"--slot-row-alt-fires", L"--slot-row-click-bind",
+        L"--apply-keeps-palette-open", L"--recent-survives", L"--idle-handoff",
+        L"--apply-lifecycle", L"--native-apply-no-scripting", L"--apply-script-shape",
+        L"--ime-pending-restore", L"--ime-retry", L"--ime-target-restore",
+        L"--search-throughput", L"--preset-throughput",
+        L"--first-apply-waits", L"--modal-blocks-before-call", L"--no-forced-run", L"--modal-text",
+    };
+    if (std::find(std::begin(allowed), std::end(allowed), check) == std::end(allowed)) {
+        std::cerr << "Not a background-safe fixture\n";
+        return 3;
+    }
+    if (argc == 4) {
+        wchar_t actual[128]{};
+        const auto current = GetThreadDesktop(GetCurrentThreadId());
+        if (!std::wstring_view(argv[3]).starts_with(L"XfxTest-") ||
+            !GetUserObjectInformationW(current, UOI_NAME, actual, sizeof(actual), nullptr) ||
+            wcscmp(actual, argv[3]) != 0) return 3;
+        std::cout << "Isolated background fixture\n";
+        return -1; // run the selected fixture in this verified child only
+    }
+    wchar_t exe[32768]{};
+    const DWORD length = GetModuleFileNameW(nullptr, exe, std::size(exe));
+    if (!length || length >= std::size(exe)) return 3;
+    auto name = L"XfxTest-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64());
+    const auto desk = CreateDesktopW(name.c_str(), nullptr, nullptr, 0,
+        DESKTOP_CREATEWINDOW | DESKTOP_CREATEMENU | DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS, nullptr);
+    if (!desk) return 3;
+    STARTUPINFOW si{sizeof(si)};
+    si.lpDesktop = name.data();
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdOutput = GetStdHandle(STD_OUTPUT_HANDLE);
+    si.hStdError = GetStdHandle(STD_ERROR_HANDLE);
+    PROCESS_INFORMATION child{};
+    auto args = std::wstring(L"\"") + exe + L"\" --background " + check + L" " + name;
+    DWORD status = 3;
+    if (CreateProcessW(exe, args.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &child)) {
+        CloseHandle(child.hThread);
+        if (WaitForSingleObject(child.hProcess, INFINITE) == WAIT_OBJECT_0)
+            GetExitCodeProcess(child.hProcess, &status);
+        CloseHandle(child.hProcess);
+    }
+    CloseDesktop(desk);
+    return static_cast<int>(status);
+}
+
 int wmain(int argc, wchar_t** argv) {
     std::cout << std::unitbuf; std::cerr << std::unitbuf;
+    if (argc > 1 && std::wstring_view(argv[1]) == L"--background") {
+        const int result = background_fixture(argc, argv);
+        if (argc != 4 || result != -1) return result;
+        // The private desktop has no foreground AE window. Model a focused host
+        // for ordinary fixtures; focus-loss cases explicitly override this PID.
+        g_test_hotkey_foreground_process = GetCurrentProcessId();
+    }
     std::set_terminate([] {
         try {
             if (const auto error = std::current_exception()) std::rethrow_exception(error);
@@ -501,9 +564,31 @@ int wmain(int argc, wchar_t** argv) {
     const auto regression_artifacts = argc > 1 ? fs::path(argv[1]).parent_path() : fs::path{};
     if (argc > 2) {
         const std::wstring check = argv[2];
+        // Run gesture scenarios away from the physical pointer. Simulate modifiers explicitly.
+        if (check == L"--acceptance" ||
+            check == L"--first-apply-no-error" ||
+            check == L"--drag-cleanup" ||
+            check == L"--slot-row-alt-fires" ||
+            check == L"--slot-row-click-bind" ||
+            check == L"--alt-digit-without-keyboard-state" ||
+            check == L"--esc-clears-before-closing" ||
+            check == L"--row-cell-empty-click" ||
+            check == L"--slot-row-all-ways" ||
+            check == L"--recent-survives" ||
+            check == L"--click-still-applies" ||
+            check == L"--keyboard-row-bind" ||
+            check == L"--strip-toggle" ||
+            check == L"--drag-guidance") {
+            g_test_keyboard_modifiers = 0;
+            ui_update_checks::place_test_window(g_state->window);
+        }
         if(check==L"--hotpath-surfaces")check_reused_hotpath_surfaces();
         else if(check==L"--idle-handoff")check_apply_idle_handoff();
+        else if(check==L"--continuous-workflow") check_continuous_workflow();
         else if (check == L"--ui-update-regression") ui_update_checks::check_real_catalog(real_ui_update_catalog);
+        else if (check == L"--search-throughput") search_checks::profile_input(real_ui_update_catalog);
+        else if (check == L"--preset-throughput") search_checks::profile_presets();
+        else if (check == L"--search-navigation") check_search_navigation(real_ui_update_catalog, regression_artifacts);
         else if (check == L"--cold-search-open") {
             if (!ui_update_checks::profile_cold_search_open(real_ui_update_catalog)) {
                 death_hook(nullptr,reinterpret_cast<AEGP_DeathRefcon>(g_state));
@@ -564,12 +649,17 @@ int wmain(int argc, wchar_t** argv) {
             pump();
             assert(g_state->settings.show_slot_row && g_state->settings.slot_row_modifier == L"Ctrl");
             // Choosing the same Ctrl for the digit group must be rejected as a conflict.
+            const auto previous = g_state->settings;
+            const auto previous_digit = SendMessageW(g_state->result_digit_key, CB_GETCURSEL, 0, 0);
+            assert(previous.result_digit_shortcut && previous.result_digit_modifier == L"Alt");
             SendMessageW(g_state->result_digit_key, CB_SETCURSEL, 2, 0);
             SendMessageW(g_state->window, WM_COMMAND,
                 MAKEWPARAM(kResultDigitKeyId, CBN_SELCHANGE), reinterpret_cast<LPARAM>(g_state->result_digit_key));
             pump();
             // Rejected: the digit group keeps its previous modifier instead of taking Ctrl.
-            assert(g_state->settings.result_digit_modifier.empty());
+            assert(g_state->settings == previous);
+            assert(SendMessageW(g_state->result_digit_key, CB_GETCURSEL, 0, 0) == previous_digit);
+            assert(xfx::SettingsStore::load(g_test_settings_path) == previous);
             // The conflicting label must be annotated in the other dropdown.
             wchar_t label[128]{};
             SendMessageW(g_state->result_digit_key, CB_GETLBTEXT, 2, reinterpret_cast<LPARAM>(label));
@@ -701,12 +791,11 @@ int wmain(int argc, wchar_t** argv) {
 
             // Apply #1: the host refuses with AE's real modal wording.
             g_pending_applies.clear();
-            g_first_apply_hint_shown = false;
-            g_first_apply_retries = 0;
             g_test_script_calls = 0;
             g_test_before_script = count_test_script_calls;
-            g_test_script_reply = xfx::ScriptReply{false, false, 0,
-                "错误: 当模式对话框正在等待回应时，无法运行脚本。"};
+            g_test_script_reply = decode_host_script("错误: 当模式对话框正在等待回应时，无法运行脚本。", "", false);
+            assert(g_test_script_reply->pending);
+            g_test_native_apply_decline = true; // force the script branch under test
             g_first_idle_tick = GetTickCount64() - 60000;
             g_pending_apply_since = 0;
             g_apply_clear_streak = 0;
@@ -720,12 +809,12 @@ int wmain(int argc, wchar_t** argv) {
             const std::wstring first_status(status);
             std::cout << "  first apply status: " << wide_to_utf8(first_status)
                       << " requeued=" << g_pending_applies.size()
-                      << " retries=" << g_first_apply_retries << "\n";
+                      << " attempts=" << g_test_script_calls << "\n";
             // No error dialog, no "失败" wording, and the work is still queued.
             assert(g_test_message_box_count == 0);
             assert(first_status.find(L"失败") == std::wstring::npos);
             assert(!g_pending_applies.empty());
-            assert(g_first_apply_retries >= 1);
+            assert(g_test_script_calls >= 1 && g_pending_applies.front().deferred_since != 0);
 
             // Apply #2: the host is ready and the same request succeeds.
             g_test_script_reply = xfx::ScriptReply{true, false, 1, "ok"};
@@ -739,7 +828,9 @@ int wmain(int argc, wchar_t** argv) {
             std::cout << "  after the host clears: script_calls=" << g_test_script_calls
                       << " queued=" << g_pending_applies.size() << "\n";
             assert(g_test_script_calls >= 2);
-            assert(g_first_apply_hint_shown);
+            assert(g_pending_applies.empty() && !g_state->applying_item && IsWindowVisible(g_state->window));
+            GetWindowTextW(g_state->status, status, 512);
+            assert(std::wstring(status).find(L"已应用到 1 个图层") != std::wstring::npos);
             assert(g_test_message_box_count == 0);
             std::cout << "PASS the first apply waits instead of raising an error dialog\n";
             death_hook(nullptr, reinterpret_cast<AEGP_DeathRefcon>(g_state));
@@ -775,7 +866,7 @@ int wmain(int argc, wchar_t** argv) {
             wchar_t status[512]{};
             GetWindowTextW(g_state->status, status, 512);
             std::cout << "  over cell 4: " << wide_to_utf8(status) << "\n";
-            assert(std::wstring(status).find(L"第 4 格") != std::wstring::npos);
+            assert(std::wstring(status).find(L"松开绑定到第二排 4 格") != std::wstring::npos);
 
             // Away from every cell: explain the gesture.
             g_test_drag_cursor = POINT{g_state->window ? 4 : 4, 4};
@@ -897,11 +988,14 @@ int wmain(int argc, wchar_t** argv) {
             g_first_idle_tick = GetTickCount64() - 60000;
             g_pending_apply_since = 0;
             g_apply_clear_streak = 0;
-            execute_selected();
-            for (int tick = 0; tick < 14 && !g_pending_applies.empty(); ++tick) {
-                run_pending_apply_on_idle();
-                pump_for(20);
-            }
+            // The control must not start a second action under an active drag.
+            assert(!execute_selected() && g_pending_applies.empty());
+            assert(stage_apply("test", L"", false, true, {}, false));
+            for (int i = 0; i < 6; ++i) assert(!run_pending_apply_on_idle());
+            assert(g_pending_applies.size() == 1 && IsWindowVisible(g_state->window));
+            SendMessageW(g_state->results, WM_CANCELMODE, 0, 0);
+            for (int i = 0; i < 8 && !g_pending_applies.empty(); ++i) run_pending_apply_on_idle();
+            assert(g_pending_applies.empty() && IsWindowVisible(g_state->window));
             g_test_script_reply.reset();
             g_test_drag_button_held.reset();
             g_test_drag_cursor.reset();
@@ -1121,15 +1215,19 @@ int wmain(int argc, wchar_t** argv) {
             assert(!g_state->settings.row_slots[2].empty());
             const auto dragged_key = g_state->settings.row_slots[2];
 
-            // (2) Shift + digit binds a selected result to the row, without a drag.
+            // (2) Use the configured empty-slot chord and explicitly confirm the result.
             for (auto& slot : g_state->settings.row_slots) slot.clear();
             SendMessageW(g_state->results, LB_SETCURSEL, 0, 0);
-            g_test_keyboard_modifiers = static_cast<UINT>(MOD_SHIFT);
+            g_test_keyboard_modifiers = MOD_ALT;
             SetFocus(g_state->results);
-            SendMessageW(g_state->results, WM_KEYDOWN, '7', 0);
+            SendMessageW(g_state->results, WM_SYSKEYDOWN, '7', 0);
+            assert(g_state->replacement_slot == 6 && g_state->settings.row_slots[6].empty());
+            g_test_keyboard_modifiers = 0;
+            SendMessageW(g_state->search, WM_KEYDOWN, VK_RETURN, 0);
             pump_for(80);
             g_test_keyboard_modifiers.reset();
-            std::cout << "  [2] Shift+7 bind -> slot7 " << (g_state->settings.row_slots[6].empty() ? "FAILED" : "ok") << "\n";
+            assert(g_pending_applies.empty() && g_state->replacement_slot == -1);
+            std::cout << "  [2] Alt+7 then Enter -> slot7 " << (g_state->settings.row_slots[6].empty() ? "FAILED" : "ok") << "\n";
             assert(!g_state->settings.row_slots[6].empty());
             assert(g_state->settings.row_slots[6] == dragged_key);
 
@@ -1145,15 +1243,17 @@ int wmain(int argc, wchar_t** argv) {
             for (int id : {kFilterId, kLightThemeId, kImeModeId,
                            kSlotRowKeyId, kResultDigitKeyId, kHotkeyComboId}) {
                 const HWND combo = GetDlgItem(g_state->window, id);
+                std::cout << "  surface id=" << id << " settings=" << g_state->settings_visible << " extent=" << g_state->settings_extent << "\n";
                 assert(combo && IsWindowVisible(combo));
                 RECT face{};
                 assert(GetWindowRect(combo, &face));
                 const int w = face.right - face.left, h = face.bottom - face.top;
-                HDC screen = GetDC(nullptr);
+                HDC screen = GetDC(combo);
                 HDC memory = CreateCompatibleDC(screen);
                 HBITMAP shot = CreateCompatibleBitmap(screen, w, h);
                 const auto previous = SelectObject(memory, shot);
-                BitBlt(memory, 0, 0, w, h, screen, face.left, face.top, SRCCOPY);
+                PatBlt(memory, 0, 0, w, h, WHITENESS);
+                SendMessageW(combo, WM_PRINTCLIENT, reinterpret_cast<WPARAM>(memory), PRF_CLIENT);
                 long white = 0, total = 0;
                 for (int y = 0; y < h; y += 2)
                     for (int x = 0; x < w; x += 2) {
@@ -1164,7 +1264,7 @@ int wmain(int argc, wchar_t** argv) {
                             GetBValue(pixel) > 235) ++white;
                     }
                 SelectObject(memory, previous);
-                DeleteObject(shot); DeleteDC(memory); ReleaseDC(nullptr, screen);
+                DeleteObject(shot); DeleteDC(memory); ReleaseDC(combo, screen);
                 assert(total > 0);
                 // The closed face follows the theme, so it must not be a bright system box.
                 std::cout << "  [3] combo id=" << id << " white="
@@ -1576,9 +1676,8 @@ int wmain(int argc, wchar_t** argv) {
             return 0;
         }
         else if (check == L"--keyboard-row-bind") {
-            // "选择绑定第二行" - binding a SELECTED result to the second row without a
-            // drag. Type, highlight, Shift+digit. The old branch also required Alt, so the
-            // gesture never fired at all.
+            // A Shift symbol is text, not an implicit reassignment. Bind an empty
+            // cell using the configured shortcut, then confirm the visible selection.
             show_console();
             g_state->settings.show_slot_row = true;
             g_state->settings.slot_row_modifier = L"Alt";
@@ -1592,26 +1691,27 @@ int wmain(int argc, wchar_t** argv) {
             assert(SendMessageW(g_state->results, LB_GETCOUNT, 0, 0) > 0);
             const LRESULT chosen = 0;
             SendMessageW(g_state->results, LB_SETCURSEL, chosen, 0);
-            g_test_keyboard_modifiers = static_cast<UINT>(MOD_SHIFT);
+            g_test_keyboard_modifiers = MOD_ALT;
             const auto data = SendMessageW(g_state->results, LB_GETITEMDATA, chosen, 0);
             assert(data != LB_ERR && data != 0);
             const auto expected = item_key(*reinterpret_cast<const xfx::CatalogItem*>(data));
 
-            // From the results list.
             SetFocus(g_state->results);
-            SendMessageW(g_state->results, WM_KEYDOWN, '3', 0);
-            pump_for(60);
-            std::cout << "  slot2 after Shift+3 on the list: "
-                      << (g_state->settings.row_slots[2].empty() ? "empty" : "bound") << "\n";
+            SendMessageW(g_state->results, WM_SYSKEYDOWN, '3', 0);
+            assert(g_state->replacement_slot == 2 && g_state->settings.row_slots[2].empty());
+            g_test_keyboard_modifiers = 0;
+            SendMessageW(g_state->search, WM_KEYDOWN, VK_RETURN, 0);
+            assert(g_state->replacement_slot == -1 && g_pending_applies.empty());
             assert(!g_state->settings.row_slots[2].empty());
             assert(g_state->settings.row_slots[2] == expected);
 
-            // From the search box: focus is there while the user types.
             SetFocus(g_state->search);
-            SendMessageW(g_state->search, WM_KEYDOWN, '7', 0);
-            pump_for(60);
-            std::cout << "  slot6 after Shift+7 in the search box: "
-                      << (g_state->settings.row_slots[6].empty() ? "empty" : "bound") << "\n";
+            g_test_keyboard_modifiers = MOD_ALT;
+            SendMessageW(g_state->search, WM_SYSKEYDOWN, '7', 0);
+            assert(g_state->replacement_slot == 6 && g_state->settings.row_slots[6].empty());
+            g_test_keyboard_modifiers = 0;
+            SendMessageW(g_state->search, WM_KEYDOWN, VK_RETURN, 0);
+            assert(g_state->replacement_slot == -1 && g_pending_applies.empty());
             assert(!g_state->settings.row_slots[6].empty());
             assert(g_state->settings.row_slots[6] == expected);
 
@@ -1627,6 +1727,12 @@ int wmain(int argc, wchar_t** argv) {
             assert(saved.row_slots[2] == expected);
             assert(saved.row_slots[6] == expected);
 
+            g_test_keyboard_modifiers = MOD_SHIFT;
+            SendMessageW(g_state->search, WM_KEYDOWN, '4', 0);
+            SendMessageW(g_state->search, WM_CHAR, '$', 0);
+            GetWindowTextW(g_state->search, text, 64);
+            assert(std::wstring(text).find(L"$") != std::wstring::npos && g_state->settings.row_slots[3].empty());
+            SetWindowTextW(g_state->search, L"gao");
             // Shift must not bind when a group is configured to use Shift: that key is the
             // effect shortcut then, and silently rebinding would be a regression.
             g_state->settings.slot_row_modifier = L"Shift";
@@ -1639,7 +1745,8 @@ int wmain(int argc, wchar_t** argv) {
             pump_for(60);
             g_test_keyboard_modifiers.reset();
             assert(g_state->settings.row_slots[2].empty());
-            std::cout << "PASS Shift+digit binds the selected result to the second row\n";
+            assert(g_state->replacement_slot == 2 && g_pending_applies.empty());
+            std::cout << "PASS explicit keyboard binding preserves Shift symbols and configured modifiers\n";
             death_hook(nullptr, reinterpret_cast<AEGP_DeathRefcon>(g_state));
             return 0;
         }
@@ -1939,6 +2046,7 @@ int wmain(int argc, wchar_t** argv) {
             show_console();
             pump_for(160);
             assert(g_state->ime_session_active);
+            const auto before_apply = g_state->ime_ensure_generation;
             SetWindowTextW(g_state->search, L"gao");
             populate_results();
             pump_for(120);
@@ -1955,12 +2063,18 @@ int wmain(int argc, wchar_t** argv) {
             }
             g_test_script_reply.reset();
             pump_for(120);
-            // The success path closes the palette; either way the session must be settled.
-            assert(!g_state->ime_session_active);
+            // A successful result apply returns to the same EDIT for chaining. It
+            // must reacquire IME for that edit, and settle it on actual close.
+            assert(g_pending_applies.empty() && !g_state->applying_item);
+            assert(IsWindowVisible(g_state->window) && g_state->ime_session_active);
+            assert(g_state->ime_ensure_generation > before_apply && g_state->ime.test_target_window() == g_state->search);
+            SendMessageW(g_state->window, WM_CLOSE, 0, 0);
+            pump_for(80);
+            assert(!g_state->ime_session_active && !IsWindow(g_state->window));
 
-            // 3. Reopening starts a NEW session rather than reusing the old capture.
-            if (!IsWindow(g_state->window)) { show_console(); pump_for(200); }
-            assert(g_state->ime_session_active);
+            // 3. Reopening after a real close must start a new session.
+            show_console(); pump_for(200);
+            assert(g_state->ime_session_active && g_state->ime.test_target_window() == g_state->search);
 
             // 4. Closing from the settings page also settles it.
             SendMessageW(g_state->window, WM_COMMAND, kPreferencesId, 0);
@@ -2437,6 +2551,12 @@ int wmain(int argc, wchar_t** argv) {
             g_pending_applies.clear();
             SendMessageW(g_state->slot_row_buttons[1], BM_CLICK, 0, 0);
             pump_for(120);
+            assert(g_state->replacement_slot == 1 && g_state->settings.row_slots[1].empty());
+            assert(g_pending_applies.empty() && GetFocus() == g_state->search);
+            wchar_t query1[32]{}; GetWindowTextW(g_state->search, query1, 32);
+            assert(std::wstring(query1) == L"gao" && SendMessageW(g_state->results, LB_GETCURSEL, 0, 0) == 0);
+            SendMessageW(g_state->search, WM_KEYDOWN, VK_RETURN, 0);
+            assert(g_state->replacement_slot == -1 && g_pending_applies.empty());
             assert(!g_state->settings.row_slots[1].empty());
             assert(g_pending_applies.empty());
 
@@ -2458,7 +2578,9 @@ int wmain(int argc, wchar_t** argv) {
             SendMessageW(g_state->slot_row_buttons[1], BM_CLICK, 0, 0);
             g_test_keyboard_modifiers.reset();
             pump_for(120);
-            assert(!g_state->settings.row_slots[1].empty());
+            assert(g_state->replacement_slot == 1 && g_pending_applies.empty());
+            SendMessageW(g_state->search, WM_KEYDOWN, VK_ESCAPE, 0);
+            assert(g_state->replacement_slot == -1 && g_state->settings.row_slots[1] == bound);
             std::cout << "PASS empty cell binds, filled cell runs, shift always rebinds\n";
             death_hook(nullptr, reinterpret_cast<AEGP_DeathRefcon>(g_state));
             return 0;
@@ -2762,8 +2884,7 @@ int wmain(int argc, wchar_t** argv) {
             assert(std::none_of(g_state->slot_row_buttons.begin(), g_state->slot_row_buttons.end(),
                 [](HWND b) { return b && IsWindowVisible(b); }));
 
-            // Turn it on through the combo the settings page actually shows. Index 3 is
-            // "Alt + 数字", the documented default for the second strip.
+            // Alt already belongs to result digits. A conflict must not turn the row on.
             SendMessageW(g_state->window, WM_COMMAND, kPreferencesId, 0);
             pump_for(280);
             const HWND slot_combo = GetDlgItem(g_state->window, kSlotRowKeyId);
@@ -2773,8 +2894,12 @@ int wmain(int argc, wchar_t** argv) {
                 MAKEWPARAM(kSlotRowKeyId, CBN_SELCHANGE),
                 reinterpret_cast<LPARAM>(slot_combo));
             pump_for(320);
+            assert(!g_state->settings.show_slot_row && SendMessageW(slot_combo, CB_GETCURSEL, 0, 0) == 0);
+            SendMessageW(slot_combo, CB_SETCURSEL, modifier_combo_index(L"Ctrl"), 0);
+            SendMessageW(g_state->window, WM_COMMAND, MAKEWPARAM(kSlotRowKeyId, CBN_SELCHANGE),
+                         reinterpret_cast<LPARAM>(slot_combo));
             assert(g_state->settings.show_slot_row);
-            assert(g_state->settings.slot_row_modifier == L"Alt");
+            assert(g_state->settings.slot_row_modifier == L"Ctrl");
             SendMessageW(g_state->window, WM_COMMAND, kPreferencesId, 0);
             pump_for(340);
 
@@ -2802,7 +2927,7 @@ int wmain(int argc, wchar_t** argv) {
             // And the choice must be on disk: the combo path saves before repainting.
             const auto reloaded = xfx::SettingsStore::load(g_test_settings_path);
             assert(reloaded.show_slot_row);
-            assert(reloaded.slot_row_modifier == L"Alt");
+            assert(reloaded.slot_row_modifier == L"Ctrl" && reloaded.result_digit_modifier == L"Alt");
             std::cout << "PASS the second strip turns on, fits the window and is saved\n";
             death_hook(nullptr, reinterpret_cast<AEGP_DeathRefcon>(g_state));
             return 0;
@@ -2846,9 +2971,9 @@ int wmain(int argc, wchar_t** argv) {
             assert(!reloaded.recent.empty());
             assert(reloaded.recent.front() == key);
 
-            // The successful apply closed the palette (that is the designed behaviour), so
-            // reopening it also exercises the restart path: settings are re-read from disk
-            // and the catalog is rebuilt.
+            // A successful apply stays open. Actually close the window for this restart test.
+            SendMessageW(g_state->window, WM_CLOSE, 0, 0);
+            assert(!g_state->window);
             show_console();
             pump_for(200);
             assert(IsWindow(g_state->results));
@@ -3091,12 +3216,9 @@ int wmain(int argc, wchar_t** argv) {
             const auto before_slots = g_state->settings.row_slots;
             SendMessageW(g_state->results, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(12, row_top));
             assert(g_state->result_drag_armed);
-            // Pointer stays over the list the whole time: no strip cell, no drag.
-            RECT list_box{};
-            assert(GetWindowRect(g_state->results, &list_box));
+            // No movement: the down, timer sample and up are at exactly the same point.
             g_test_drag_button_held = false;
-            g_test_drag_cursor = POINT{(list_box.left + list_box.right) / 2,
-                                       (list_box.top + list_box.bottom) / 2};
+            g_test_drag_cursor = g_state->result_drag_origin;
             SendMessageW(g_state->window, WM_TIMER, kResultDragTimerId, 0);
             g_test_drag_button_held.reset();
             g_test_drag_cursor.reset();
@@ -3106,6 +3228,7 @@ int wmain(int argc, wchar_t** argv) {
             assert(!g_state->result_drag_armed);
             // Nothing was bound by the click, and the apply path was reached.
             assert(g_state->settings.row_slots == before_slots);
+            assert(g_pending_applies.size() == 1 && g_pending_applies.front().item_key == L"ADBE Gaussian Blur 2");
             std::cout << "PASS a click that never reaches the strip still applies\n";
             death_hook(nullptr, reinterpret_cast<AEGP_DeathRefcon>(g_state));
             return 0;
@@ -3221,6 +3344,8 @@ int wmain(int argc, wchar_t** argv) {
             // USER REPORT: "筛选有 5 项，Tab 只在 3 项里循环，收藏/最近键盘永远到不了."
             // cycle_filter used a hard-coded %3 against a five-entry combo.
             show_console();
+            ui_update_checks::place_test_window(g_state->window);
+            g_test_keyboard_modifiers = 0; // only the modifiers dispatched by the fixture
             pump_for(120);
             const LRESULT total = SendMessageW(g_state->filter, CB_GETCOUNT, 0, 0);
             assert(total == 5);
@@ -3238,6 +3363,7 @@ int wmain(int argc, wchar_t** argv) {
             assert(seen.size() == 5);
             assert(std::find(seen.begin(), seen.end(), 3) != seen.end());
             assert(std::find(seen.begin(), seen.end(), 4) != seen.end());
+            g_test_keyboard_modifiers.reset();
             SendMessageW(g_state->filter, CB_SETCURSEL, 0, 0);
             populate_results();
             std::cout << "PASS Tab reaches all five filters including 收藏 and 最近\n";
@@ -3315,10 +3441,12 @@ int wmain(int argc, wchar_t** argv) {
             return 0;
         }
         else if (check == L"--slot-row-alt-fires") {
-            // The DEFAULT second-strip binding is Alt+1..9, and Alt+digit arrives as
+            // Set the second-strip binding to Alt+1..9, and Alt+digit arrives as
             // WM_SYSKEYDOWN. If the key handler only listens to WM_KEYDOWN, the shortcut
             // simply never fires - which reads as "the second strip does not work".
             show_console();
+            ui_update_checks::place_test_window(g_state->window);
+            g_test_keyboard_modifiers = 0; // only the modifiers dispatched by the fixture
             g_state->settings.show_slot_row = true;
             g_state->settings.slot_row_modifier = L"Alt";
             for (auto& slot : g_state->settings.row_slots) slot.clear();
@@ -3345,17 +3473,24 @@ int wmain(int argc, wchar_t** argv) {
             // With Alt held, Alt+3 must be consumed as the strip shortcut and must queue
             // the bound effect for the host.
             g_test_keyboard_modifiers = MOD_ALT;
+            assert(digit_shortcut_allowed() && g_state->settings.slot_row_modifier == L"Alt");
             assert(try_digit_shortcut('3', down, false));
             assert(!g_pending_applies.empty());
             g_pending_applies.clear();
-            // Without Alt the same key belongs to "apply the 3rd result", not the strip.
+            // In a non-empty edit 3 remains text; on the list it belongs to the
+            // primary slot, never to the second strip or the third result.
             g_test_keyboard_modifiers = 0;
-            assert(!try_digit_shortcut('3', down, false));
+            assert(!try_digit_shortcut('3', down, true));
+            assert(g_pending_applies.empty());
+            g_state->settings.slots[2] = L"ADBE Glo2";
+            assert(try_digit_shortcut('3', down, false));
+            assert(g_pending_applies.size() == 1 && g_pending_applies.front().item_key == L"ADBE Glo2");
+            g_pending_applies.clear();
             // The window proc must route WM_SYSKEYDOWN into that handler at all.
             g_test_keyboard_modifiers = MOD_ALT;
             SetFocus(g_state->results);
             SendMessageW(g_state->results, WM_SYSKEYDOWN, '3', down);
-            assert(!g_pending_applies.empty());
+            assert(g_pending_applies.size() == 1 && g_pending_applies.front().item_key == g_state->settings.row_slots[2]);
             g_pending_applies.clear();
             g_test_keyboard_modifiers.reset();
             std::cout << "PASS Alt+digit reaches the second strip (WM_SYSKEYDOWN)\n";
@@ -3381,10 +3516,18 @@ int wmain(int argc, wchar_t** argv) {
 
             // 1. Shift+click an empty cell.
             SendMessageW(g_state->results, LB_SETCURSEL, 0, 0);
+            g_test_keyboard_modifiers = MOD_SHIFT;
             SendMessageW(g_state->window, WM_COMMAND,
                 MAKEWPARAM(kSlotRowFirstId + 0, BN_CLICKED),
                 reinterpret_cast<LPARAM>(g_state->slot_row_buttons[0]));
+            g_test_keyboard_modifiers.reset();
             pump();
+            assert(g_state->replacement_slot == 0 && g_state->settings.row_slots[0].empty());
+            assert(g_pending_applies.empty() && GetFocus() == g_state->search);
+            wchar_t query0[32]{}; GetWindowTextW(g_state->search, query0, 32);
+            assert(std::wstring(query0) == L"gao" && SendMessageW(g_state->results, LB_GETCURSEL, 0, 0) == 0);
+            SendMessageW(g_state->search, WM_KEYDOWN, VK_RETURN, 0);
+            assert(g_state->replacement_slot == -1 && g_pending_applies.empty());
             assert(g_state->settings.row_slots[0] == expected);
 
             // 2. Clicking an empty cell binds (no modifier key held).
@@ -3392,6 +3535,12 @@ int wmain(int argc, wchar_t** argv) {
                 MAKEWPARAM(kSlotRowFirstId + 1, BN_CLICKED),
                 reinterpret_cast<LPARAM>(g_state->slot_row_buttons[1]));
             pump();
+            assert(g_state->replacement_slot == 1 && g_state->settings.row_slots[1].empty());
+            assert(g_pending_applies.empty() && GetFocus() == g_state->search);
+            wchar_t query1[32]{}; GetWindowTextW(g_state->search, query1, 32);
+            assert(std::wstring(query1) == L"gao" && SendMessageW(g_state->results, LB_GETCURSEL, 0, 0) == 0);
+            SendMessageW(g_state->search, WM_KEYDOWN, VK_RETURN, 0);
+            assert(g_state->replacement_slot == -1 && g_pending_applies.empty());
             assert(g_state->settings.row_slots[1] == expected);
 
             // 3. Right-click menu command path.
@@ -3432,6 +3581,8 @@ int wmain(int argc, wchar_t** argv) {
             // gesture for "bind this to the second row" and it used to report the slot as
             // empty instead of binding.
             show_console();
+            ui_update_checks::place_test_window(g_state->window);
+            g_test_keyboard_modifiers = 0; // only the modifiers dispatched by the fixture
             g_state->settings.show_slot_row = true;
             for (auto& slot : g_state->settings.row_slots) slot.clear();
             SetWindowTextW(g_state->search, L"gao");
@@ -3450,6 +3601,12 @@ int wmain(int argc, wchar_t** argv) {
                 MAKEWPARAM(kSlotRowFirstId + 7, BN_CLICKED),
                 reinterpret_cast<LPARAM>(g_state->slot_row_buttons[7]));
             pump();
+            assert(g_state->replacement_slot == 7 && g_state->settings.row_slots[7].empty());
+            assert(g_pending_applies.empty() && GetFocus() == g_state->search);
+            wchar_t query7[32]{}; GetWindowTextW(g_state->search, query7, 32);
+            assert(std::wstring(query7) == L"gao" && SendMessageW(g_state->results, LB_GETCURSEL, 0, 0) == 0);
+            SendMessageW(g_state->search, WM_KEYDOWN, VK_RETURN, 0);
+            assert(g_state->replacement_slot == -1 && g_pending_applies.empty());
             assert(g_state->settings.row_slots[7] == expected);
             assert(xfx::SettingsStore::load(g_test_settings_path).row_slots[7] == expected);
             // Clicking it again must RUN it, not overwrite the binding with a different row.
@@ -3459,6 +3616,8 @@ int wmain(int argc, wchar_t** argv) {
                 reinterpret_cast<LPARAM>(g_state->slot_row_buttons[7]));
             pump();
             assert(g_state->settings.row_slots[7] == before_second_click);
+            g_test_keyboard_modifiers.reset();
+            assert(g_pending_applies.size() == 1 && g_pending_applies.front().item_key == expected);
             std::cout << "PASS clicking an empty second-strip cell binds, a filled one runs\n";
             death_hook(nullptr, reinterpret_cast<AEGP_DeathRefcon>(g_state));
             return 0;
@@ -4277,13 +4436,13 @@ else if (check == L"--popup-round") {
             auto item = g_test_catalog[0]; item.display_name = L"fixture " + std::to_wstring(i);
             item.match_name = "fixture-" + std::to_string(i); many.push_back(std::move(item));
         }
-        g_state->engine = xfx::SearchEngine(many);
+        g_state->engine = std::make_shared<const xfx::SearchEngine>(many);
         SetWindowTextW(g_state->search, L"fixture");
         assert(SendMessageW(g_state->results, LB_GETCOUNT, 0, 0) == 12);
         assert((GetWindowLongPtrW(g_state->results, GWL_STYLE) & LBS_MULTICOLUMN) == 0);
         SendMessageW(g_state->results, LB_SETTOPINDEX, 4, 0);
         assert(SendMessageW(g_state->results, LB_GETTOPINDEX, 0, 0) == 4);
-        g_state->engine = xfx::SearchEngine(g_state->catalog);
+        g_state->engine = std::make_shared<const xfx::SearchEngine>(g_state->catalog);
         SetWindowTextW(g_state->search, L"g");
     }
     {

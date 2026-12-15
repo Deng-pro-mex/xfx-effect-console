@@ -40,6 +40,11 @@ struct Trace {
         const std::vector<int> expected=changed
             ?std::vector<int>{CBN_DROPDOWN,CBN_SELCHANGE,CBN_SELENDOK,CBN_CLOSEUP}
             :std::vector<int>{CBN_DROPDOWN,commit?CBN_SELENDOK:CBN_SELENDCANCEL,CBN_CLOSEUP};
+        if (codes != expected) {
+            std::cerr << "combo=" << GetDlgCtrlID(combo) << " commit=" << commit << " changed=" << changed << " codes:";
+            for (int code : codes) std::cerr << " " << code;
+            std::cerr << "\n";
+        }
         interaction_require(codes==expected,"owned combo notification order/count changed");
         interaction_require(closed_before_notify,"owned combo notified before its popup was destroyed");
     }

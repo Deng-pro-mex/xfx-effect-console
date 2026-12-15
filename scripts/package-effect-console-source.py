@@ -63,7 +63,8 @@ manifest = []
 for p in sorted(dest.rglob('*')):
     if p.is_file():
         manifest.append(hashlib.sha256(p.read_bytes()).hexdigest() + '  ' + p.relative_to(dest).as_posix())
-(dest / 'SOURCE-SHA256SUMS.txt').write_text('\n'.join(manifest) + '\n', encoding='utf-8')
+# Keep the manifest itself byte-identical to the Git blob on Windows too.
+(dest / 'SOURCE-SHA256SUMS.txt').write_bytes(('\n'.join(manifest) + '\n').encode('utf-8'))
 with zipfile.ZipFile(archive, 'w', zipfile.ZIP_DEFLATED, compresslevel=9) as z:
     for p in sorted(dest.rglob('*')):
         if p.is_file():

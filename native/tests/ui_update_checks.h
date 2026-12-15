@@ -100,7 +100,7 @@ static void assert_primary_slots_complete(bool visible) {
         wchar_t tooltip_text[1024]{};info.lpszText=tooltip_text;
         SendMessageW(g_state->tooltip,TTM_GETTEXTW,std::size(tooltip_text),reinterpret_cast<LPARAM>(&info));
         const auto expected=L"第一排快捷槽 "+std::to_wstring(index+1)+L"："+label+
-            L" · 单击执行；右键替换、备注或清空；主页按数字 1-9 执行";
+            L" · 空槽点击绑定；有内容时单击应用，Shift+单击替换；右键更多";
         assert(std::wstring(tooltip_text)==expected);
     }
 }
@@ -152,23 +152,19 @@ static void settle_surface() {
     pump();
     assert(!GetUpdateRect(g_state->window, nullptr, FALSE));
 }
-// These fixtures exercise programmatic selection, not hover. A native list
-// shown under a stationary pointer can receive WM_MOUSEMOVE without input injection.
-struct PointerParking {
-    POINT saved{};bool moved=false;
-    PointerParking(){
-        if(!GetCursorPos(&saved))return;
-        RECT window{};GetWindowRect(g_state->window,&window);
-        const int left=GetSystemMetrics(SM_XVIRTUALSCREEN),top=GetSystemMetrics(SM_YVIRTUALSCREEN);
-        const int right=left+GetSystemMetrics(SM_CXVIRTUALSCREEN)-1;
-        const int x=window.left>left+1?left+1:right;
-        moved=SetCursorPos(x,top+1)!=FALSE;pump();
-    }
-    ~PointerParking(){if(moved)SetCursorPos(saved.x,saved.y);}
-};
+// Move only the fixture, never the user’s pointer, before taking counters.
+static void place_test_window(HWND window) {
+    POINT mouse{}; MONITORINFO info{sizeof(info)}; RECT box{};
+    if (!GetCursorPos(&mouse) || !GetWindowRect(window, &box) ||
+        !GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &info)) return;
+    const auto& work = info.rcWork;
+    const int x = mouse.x < work.left + (work.right - work.left) / 2
+        ? (std::max)(work.left, work.right - (box.right - box.left)) : work.left;
+    SetWindowPos(window, nullptr, x, work.top, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER);
+    pump();
+}
 static void check_settings_toggle() {
     assert(!g_state->settings_visible);
-    PointerParking pointer;
     const auto stored = g_state->settings;
     const HWND list = g_state->results;
     const auto keys = visible_keys();
@@ -238,6 +234,7 @@ static void check_real_catalog(const std::vector<xfx::CatalogItem>& actual_catal
     // The caller retains the production TSV loader result before later two-item
     // localization fixtures replace the dictionary. No synthetic catalog expansion.
     assert(actual_catalog.size() == 1203);
+    place_test_window(g_state->window);
     assert(std::any_of(actual_catalog.begin(), actual_catalog.end(), [](const auto& item) {
         return item.match_name == "ADBE Gaussian Blur 2";
     }));
@@ -539,7 +536,6 @@ static bool report_latency(const LatencySamples& result) {
 // reconstructs a real home window outside timing; no hidden query/ensure warmup.
 static bool profile_cold_search_open(const std::vector<xfx::CatalogItem>& actual_catalog) {
     assert(actual_catalog.size()==1203 && IsWindow(g_state->window));
-    PointerParking pointer;
     assert(std::any_of(actual_catalog.begin(),actual_catalog.end(),[](const auto& item){return item.match_name=="ADBE Gaussian Blur 2";}));
     assert(std::any_of(actual_catalog.begin(),actual_catalog.end(),[](const auto& item){return item.match_name=="PEDG2";}));
     const auto settings=g_state->settings;
@@ -572,6 +568,7 @@ static bool profile_cold_search_open(const std::vector<xfx::CatalogItem>& actual
         assert(GetWindowTextLengthW(g_state->search)==0 && shortcut_list_mode());
         assert(SendMessageW(g_state->results,LB_GETCOUNT,0,0)==9);
         assert(g_state->catalog.size()==1203 && g_test_catalog_scan_count==scans);
+        place_test_window(g_state->window);
         complete_visible_frame(); // only the real homepage is created/painted before timing
         const HWND window=g_state->window,home_list=g_state->results;
         const auto before=counters();
@@ -593,7 +590,8 @@ static bool profile_cold_search_open(const std::vector<xfx::CatalogItem>& actual
         assert(!shortcut_list_mode() && !(GetWindowLongPtrW(g_state->results,GWL_STYLE)&LBS_MULTICOLUMN));
         assert(!IsWindow(home_list) && counters().recreate==before.recreate+1);
         assert(SendMessageW(g_state->results,LB_GETCOUNT,0,0)>16 && counters().search==before.search+1);
-        assert(SendMessageW(g_state->results,LB_GETCURSEL,0,0)==0 && !has_pending_paint(window));
+        assert(SendMessageW(g_state->results,LB_GETCURSEL,0,0)==0);
+        assert(!has_pending_paint(window));
         assert(g_state->settings==settings && g_test_settings_path==settings_file);
         assert(g_state->persisted_settings==snapshot && g_state->persisted_settings_path==snapshot_path);
         assert(counters().settings_write==before.settings_write && counters().trace_write==before.trace_write);
@@ -655,6 +653,7 @@ static bool profile_cold_settings_open(const std::vector<xfx::CatalogItem>& actu
         assert_settings_absent();assert_primary_slots_absent();
         assert(GetWindowTextLengthW(g_state->search)==0 && shortcut_list_mode());
         assert(g_state->catalog.size()==1203 && g_test_catalog_scan_count==scans);
+        place_test_window(g_state->window);
         complete_visible_frame(); // homepage paint/reconstruction outside boundary, never pre-create settings
         const HWND window=g_state->window,list=g_state->results;
         const auto before=counters();

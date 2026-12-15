@@ -44,6 +44,7 @@ struct SearchCandidate {
 class SearchEngine {
 public:
     explicit SearchEngine(std::vector<CatalogItem> items);
+    static std::wstring normalize_query(const std::wstring& query);
     std::vector<SearchResult> search(const std::wstring& query) const;
     // Catalog/index order, intentionally unsorted so the UI can filter/rank once.
     // Pointers survive subsequent const searches, but not destruction, replacement,

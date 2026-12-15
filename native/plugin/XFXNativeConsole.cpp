@@ -12,6 +12,8 @@
 #include <commctrl.h>
 #include <commdlg.h>
 #include <uxtheme.h>
+#include <dwmapi.h>
+#pragma comment(lib, "dwmapi.lib")
 #include <imm.h>
 #include <shlobj.h>
 #include <gdiplus.h>
@@ -57,6 +59,7 @@
 #include "../src/ae_capture.h"
 #include "../src/console_support.h"
 #include "../src/catalog_customization.h"
+#include "result_pages.h"
 #include "../src/text_input_dialog.h"
 #include "../src/extendscript_bridge.h"
 #include "../src/ui_theme.h"
@@ -144,7 +147,7 @@ constexpr int kCaptureLocationLabelId = 1036;
 constexpr int kFullResolutionId = 1037;
 constexpr int kThumbnailCacheClearId = 1038;
 constexpr int kUpdateId = 1039;
-constexpr char kProductVersion[] = "1.5.75";
+constexpr char kProductVersion[] = "1.5.77";
 constexpr int kLayerStyleFirstId = 1100;
 constexpr int kLayerStyleRowHeight = 36;
 constexpr int kSlotRowHeight = 44;
@@ -714,6 +717,7 @@ struct PluginState {
     HWND window = nullptr;
     HWND hotkey_window = nullptr;
     HWND search = nullptr;
+    std::uint64_t query_revision = 0; // a queued apply may outlive an edit or window
     HWND filter = nullptr;
     RECT search_surface_bounds{};
     SIZE last_layout_size{};
@@ -767,11 +771,13 @@ struct PluginState {
     // Memory DCs/bitmaps only: no HWND or host DC survives a palette close.
     std::vector<std::shared_ptr<PaintBuffer>> idle_paint_buffers;
     std::uint64_t idle_paint_pixels=0;
-    xfx::SearchEngine engine;
+    std::shared_ptr<const xfx::SearchEngine> engine, displayed_engine;
+    xfx::ResultPages result_pages;
     xfx::Settings settings;
     std::optional<xfx::Settings> persisted_settings;
     fs::path persisted_settings_path;
-    // Borrow only our LISTBOX-owned snapshots; clear alongside clear_result_data().
+    // Pointers below refer to displayed_home or the retained displayed_engine.
+    std::vector<xfx::CatalogItem> displayed_home;
     std::vector<const xfx::CatalogItem*> displayed_results;
     bool results_dirty = true;
     bool results_paint_pending = false;
@@ -814,6 +820,7 @@ struct PluginState {
     std::wstring shortcut_label_signature;
     ResultAction result_hover_action = ResultAction::None;
     int result_hover_row = -1;
+    std::optional<POINT> stationary_pointer; // screen coordinates at keyboard/layout change
     HWND preview_window = nullptr;
     wchar_t suppressed_search_character = 0;
     int consumed_digit_scan = -1; // only swallow WM_CHAR for a keydown actually consumed
@@ -836,6 +843,8 @@ struct PluginState {
     bool result_drag_active = false;
     POINT result_drag_origin{};
     int replacement_slot = -1; // same encoding as drag targets: second 0..8, first 9..17
+    std::wstring pre_picker_query, pre_picker_key;
+    LRESULT pre_picker_filter = 0, pre_picker_selection = 0, pre_picker_top = 0;
     struct SlotUndo {
         int target = -1;
         std::wstring before_key, before_label, after_key, after_label;
@@ -843,6 +852,10 @@ struct PluginState {
     } slot_undo;
     HWND undo_slot_button = nullptr;
     HWND drag_ghost = nullptr;
+    UINT drag_ghost_dpi = 0;
+    POINT drag_ghost_position{};
+    PaintBuffer result_actions; // common, unselected icons; no host DC retained
+    PaintBuffer slot_chips[2], result_badge;
     int result_drag_row = -1;
     int result_drag_target = -1; // 0..8 second strip; 9..17 primary slots
     std::wstring result_drag_key; // immutable identity captured on press, never row-index identity
@@ -869,7 +882,7 @@ struct PluginState {
     ULONGLONG expand_started = 0;
     int expand_from = 0, expand_to = 0, settings_extent = 0;
 
-    PluginState() : engine({}) {}
+    PluginState() : engine(std::make_shared<const xfx::SearchEngine>(std::vector<xfx::CatalogItem>{})) {}
 };
 
 PluginState* g_state = nullptr;
@@ -903,6 +916,10 @@ bool reduced_motion() {
 }
 
 void repaint_theme_windows() {
+    for (auto& [_, buffer] : g_state->paint_buffers) if (buffer) buffer->face.reset();
+    g_state->result_actions.needs_clear = true;
+    for (auto& chip : g_state->slot_chips) chip.needs_clear = true;
+    g_state->result_badge.needs_clear = true;
     xfx::script_bridge().set_theme(colors());
     for (HWND window : {g_state->window, g_state->gallery_window, g_state->preview_window}) {
         if (IsWindow(window)) RedrawWindow(window, nullptr, nullptr,
@@ -957,7 +974,7 @@ LRESULT theme_control_color(UINT message,HDC dc,HWND control=nullptr) {
     // uses keeps the page readable without every row shouting at once.
     const bool quiet=(control==g_state->status && !g_state->status_important) ||
         control==g_state->slot_row_hint || control==g_state->result_digit_hint;
-    SetTextColor(dc,quiet?colors().quiet:colors().text);
+    SetTextColor(dc,quiet?colors().muted:colors().text);
     const bool background=message==WM_CTLCOLORSTATIC || message==WM_CTLCOLORBTN;
     SetBkColor(dc,background?colors().background:search?colors().search:colors().input);
     return reinterpret_cast<LRESULT>(background?g_state->background_brush:search?g_state->search_brush:g_state->input_brush);
@@ -1006,6 +1023,8 @@ bool bind_slot_key(int target, const std::wstring& key);
 void begin_slot_replacement(int target);
 void cancel_slot_replacement();
 bool cancel_slot_interaction();
+void escape_palette(LPARAM flags);
+void finish_slot_replacement(bool saved);
 void undo_slot_edit();
 void update_slot_undo_control();
 void layout_controls(HWND hwnd);
@@ -1014,7 +1033,7 @@ bool sync_primary_slot_controls(bool register_tooltips=false);
 
 LRESULT CALLBACK button_hover_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam,
     UINT_PTR subclass, DWORD_PTR) {
-    if(g_state && message==WM_KEYDOWN && wparam==VK_ESCAPE && cancel_slot_interaction())return 0;
+    if (g_state && message == WM_KEYDOWN && wparam == VK_ESCAPE) { escape_palette(lparam); return 0; }
     if (g_state && (message == WM_KEYDOWN || message == WM_SYSKEYDOWN) &&
         dispatch_digit_shortcut(wparam,lparam,false,message)) return 0;
     // Right-click on a second-strip button opens its own menu: bind the selected search
@@ -1163,6 +1182,7 @@ struct BufferedSurface {
 #endif
             if(!saved){abandon();return;}
             buffer->busy=true;
+            buffer->face.reset();
             if(!SetViewportOrgEx(buffer->memory,-rect.left,-rect.top,nullptr) ||
                 SelectClipRgn(buffer->memory,nullptr)==ERROR ||
                 IntersectClipRect(buffer->memory,rect.left,rect.top,rect.right,rect.bottom)==ERROR) {abandon();return;}
@@ -1187,6 +1207,19 @@ struct BufferedSurface {
         RestoreDC(buffer->memory,saved);buffer->busy=false;
     }}
 };
+// A static control may be shown again without changing a single pixel. Reuse
+// its existing private back buffer, not a new bitmap or a retained window DC.
+// Any borrow (including a partial or animated frame) revokes the old stamp.
+bool replay_face(HWND owner, HDC dc, const RECT& rect, std::wstring_view text) {
+    const auto found = g_state->paint_buffers.find(owner);
+    if (!dc || found == g_state->paint_buffers.end() || !found->second) return false;
+    const auto& image = *found->second;
+    if (image.busy || image.needs_clear || !image.face ||
+        !EqualRect(&image.face->rect, &rect) || image.face->text != text) return false;
+    return BitBlt(dc, rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top,
+                  image.memory, 0, 0, SRCCOPY) != FALSE;
+}
+
 void paint_button_surface(const DRAWITEMSTRUCT& draw, bool primary = false) {
     SetDCBrushColor(draw.hDC, colors().background);
     FillRect(draw.hDC, &draw.rcItem, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
@@ -1204,17 +1237,19 @@ void paint_button_surface(const DRAWITEMSTRUCT& draw, bool primary = false) {
     Gdiplus::GraphicsPath clip;
     xfx::rounded_path(clip, rect, radius);
     Gdiplus::SolidBrush brush(vector_color(base)); graphics.FillPath(&brush, &clip);
-    graphics.SetClip(&clip);
     const auto found = g_state->button_hovers.find(draw.hwndItem);
-    if(!disabled && found!=g_state->button_hovers.end() && !found->second.ripples.empty() && !reduced_motion())for (const auto& wave : found->second.ripples) {
-        const double t = (std::min)(1.0, (button_hover_time() - wave.started) / 700.0);
-        const double dx = (std::max)(wave.origin.x - draw.rcItem.left, draw.rcItem.right - wave.origin.x);
-        const double dy = (std::max)(wave.origin.y - draw.rcItem.top, draw.rcItem.bottom - wave.origin.y);
-        const float r = static_cast<float>(std::hypot(dx, dy) * (1 - std::pow(1-t, 3)));
-        Gdiplus::SolidBrush ink(vector_color(selected ? c.selected_text : c.accent, static_cast<BYTE>(85 * (1-t))));
-        graphics.FillEllipse(&ink, wave.origin.x-r, wave.origin.y-r, 2*r, 2*r);
+    if (!disabled && found != g_state->button_hovers.end() && !found->second.ripples.empty() && !reduced_motion()) {
+        graphics.SetClip(&clip);
+        for (const auto& wave : found->second.ripples) {
+            const double t = (std::min)(1.0, (button_hover_time() - wave.started) / 700.0);
+            const double dx = (std::max)(wave.origin.x - draw.rcItem.left, draw.rcItem.right - wave.origin.x);
+            const double dy = (std::max)(wave.origin.y - draw.rcItem.top, draw.rcItem.bottom - wave.origin.y);
+            const float r = static_cast<float>(std::hypot(dx, dy) * (1 - std::pow(1-t, 3)));
+            Gdiplus::SolidBrush ink(vector_color(selected ? c.selected_text : c.accent, static_cast<BYTE>(85 * (1-t))));
+            graphics.FillEllipse(&ink, wave.origin.x-r, wave.origin.y-r, 2*r, 2*r);
+        }
+        graphics.ResetClip();
     }
-    graphics.ResetClip();
     Gdiplus::Pen border(vector_color((draw.itemState & ODS_FOCUS) ? c.accent : c.divider), (draw.itemState & ODS_FOCUS) ? 2.0f : 1.0f);
     graphics.DrawPath(&border, &clip);
 }
@@ -1325,6 +1360,12 @@ void repaint_slot_row_cells() {
         for (HWND button : buttons) if (IsWindow(button)) InvalidateRect(button, nullptr, FALSE);
 }
 
+void invalidate_drop_target(int target) {
+    if (target < 0 || target >= 18) return;
+    const auto cell = target >= 9 ? g_state->slot_buttons[target - 9] : g_state->slot_row_buttons[target];
+    if (IsWindow(cell)) InvalidateRect(cell, nullptr, FALSE);
+}
+
 // Follows the real cursor. A drag can receive coalesced or filtered moves, so the
 // reported position is not trustworthy; the cursor always is.
 void handle_drag_poll();
@@ -1394,10 +1435,17 @@ LRESULT CALLBACK drag_ghost_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM 
 
 // Creates (once) and positions the ghost under the pointer. The text is the result being
 // dragged plus the cell it would land on, so the operation is readable in place.
-void update_drag_ghost(int target) {
+void update_drag_ghost(int target, POINT cursor) {
     if (!g_state || !g_state->result_drag_armed) { destroy_drag_ghost(); return; }
-    POINT cursor{};
-    if (!pointer_cursor_position(cursor)) return;
+    const UINT dpi = g_state->ui_dpi;
+    const int x = cursor.x + MulDiv(14, dpi, 96);
+    const int y = cursor.y + MulDiv(14, dpi, 96);
+    if (IsWindow(g_state->drag_ghost) && target == g_state->result_drag_target && dpi == g_state->drag_ghost_dpi) {
+        auto& pos = g_state->drag_ghost_position;
+        if ((x != pos.x || y != pos.y) && SetWindowPos(g_state->drag_ghost, nullptr, x, y, 0, 0,
+                SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSIZE)) pos = {x, y};
+        return; // no layout, text measurement or paint on a stationary poll
+    }
     if (!IsWindow(g_state->drag_ghost)) {
         WNDCLASSEXW wc{sizeof(wc)};
         wc.lpfnWndProc = drag_ghost_proc;
@@ -1426,21 +1474,16 @@ void update_drag_ghost(int target) {
         if (previous) SelectObject(dc, previous);
         ReleaseDC(g_state->window, dc);
     }
-    const int dpi = GetDpiForWindow(g_state->window);
     const int width = (std::min)(MulDiv(260, dpi, 96), text_width + MulDiv(20, dpi, 96));
     const int height = MulDiv(24, dpi, 96);
-    // Offset from the pointer so the ghost never sits under the cursor hotspot.
-    const int x = cursor.x + MulDiv(14, dpi, 96);
-    const int y = cursor.y + MulDiv(14, dpi, 96);
-    SetWindowPos(g_state->drag_ghost, HWND_TOPMOST, x, y, width, height,
-        SWP_NOACTIVATE | SWP_SHOWWINDOW);
     SetWindowTextW(g_state->drag_ghost, text.c_str());
+    if (SetWindowPos(g_state->drag_ghost, HWND_TOPMOST, x, y, width, height, SWP_NOACTIVATE | SWP_SHOWWINDOW)) {
+        g_state->drag_ghost_dpi = dpi;
+        g_state->drag_ghost_position = {x, y};
+    }
     InvalidateRect(g_state->drag_ghost, nullptr, FALSE);
     UpdateWindow(g_state->drag_ghost);
 }
-
-void destroy_drag_ghost();
-void update_drag_ghost(int target);
 
 void update_result_drag_target(std::optional<POINT> event_cursor = {}) {
     if (!g_state || !g_state->result_drag_armed) return;
@@ -1464,8 +1507,9 @@ void update_result_drag_target(std::optional<POINT> event_cursor = {}) {
     }
     const int target = slot_row_cell_at(cursor);
     // Position is per move/tick. Only status and target highlights are transition-based.
-    update_drag_ghost(target);
+    update_drag_ghost(target, cursor);
     if (target == g_state->result_drag_target) return;
+    invalidate_drop_target(g_state->result_drag_target);
     g_state->result_drag_target = target;
     update_trace("drag-target=" + std::to_string(target) + " cursor=" +
         std::to_string(cursor.x) + "," + std::to_string(cursor.y));
@@ -1476,7 +1520,7 @@ void update_result_drag_target(std::optional<POINT> event_cursor = {}) {
             std::to_wstring(target % 9 + 1) + L" 格", true);
     else if (g_state->result_drag_armed)
         set_status(L"正在拖动：把结果拖到下面的快捷栏格子上再松手");
-    repaint_slot_row_cells();
+    invalidate_drop_target(target);
 }
 
 // The shortcut is no longer recorded by typing into a hidden control; it is picked from a
@@ -1616,14 +1660,19 @@ void export_diagnostic_log();
 void set_status(const std::wstring& message, bool success) {
     if (g_state && g_state->status) {
         const auto visible_message=g_state->replacement_slot>=0 ?
-            (std::wstring(L"替换")+(g_state->replacement_slot>=9?L"第一排 ":L"第二排 ")+
-             std::to_wstring(g_state->replacement_slot%9+1)+L" 格 · 点击结果绑定 / Esc取消 · "+message):message;
+            (std::wstring(L"绑定到")+(g_state->replacement_slot>=9?L"第一排 ":L"第二排 ")+
+             std::to_wstring(g_state->replacement_slot%9+1)+L" 格 · Enter 绑定 · Esc 取消 · "+message):message;
+        const bool important = g_state->replacement_slot >= 0 || message.find(L"失败") != std::wstring::npos || message.find(L"不可用") != std::wstring::npos ||
+            message.find(L"部分完成") != std::wstring::npos;
+        if (important != g_state->status_important) {
+            g_state->status_important = important;
+            SendMessageW(g_state->status, WM_SETFONT, reinterpret_cast<WPARAM>(important ? g_state->font : g_state->status_font), FALSE);
+        }
         SetWindowTextW(g_state->status, visible_message.c_str());
-        g_state->status_important=message.find(L"失败")!=std::wstring::npos || message.find(L"不可用")!=std::wstring::npos || message.find(L"部分完成")!=std::wstring::npos;
-        SendMessageW(g_state->status,WM_SETFONT,reinterpret_cast<WPARAM>(g_state->status_important?g_state->font:g_state->status_font),TRUE);
-        // Call sites classify actual outcomes; message wording never decides expiry.
-        g_state->status_expires = success && g_state->replacement_slot<0 ? GetTickCount64() + 2000 : 0;
-        if (g_state->window) { KillTimer(g_state->window,0xB003); if(g_state->status_expires) SetTimer(g_state->window,0xB003,2000,nullptr); }
+        const bool had_expiry = g_state->status_expires != 0;
+        g_state->status_expires = success && g_state->replacement_slot < 0 ? GetTickCount64() + 2000 : 0;
+        if (g_state->window && g_state->status_expires) SetTimer(g_state->window, 0xB003, 2000, nullptr);
+        else if (g_state->window && had_expiry) KillTimer(g_state->window, 0xB003);
     }
 }
 
@@ -1752,13 +1801,14 @@ void toggle_favorite_key(const std::wstring& key);
 void toggle_pinned(const std::wstring& key);
 void assign_next_slot();
 ResultAction result_action_at_point(POINT point);
-void update_result_tooltip(ResultAction action, int row);
+void update_result_tooltip(ResultAction action, int row, bool mode_changed = false);
 bool shortcut_list_mode();
 std::wstring slot_display_label(int slot);
 std::wstring item_key(const xfx::CatalogItem& item);
 void assign_slot(int slot);
-xfx::ScriptReply execute_slot(int slot);
-void populate_results(bool resize_window = true, bool update_status = true);
+xfx::ScriptReply execute_slot(int slot, std::uint64_t request_id = 0);
+void populate_results(bool resize_window = true, bool update_status = true, bool preserve_selection = false,
+                      bool edit_only = false);
 void rebuild_customized_catalog();
 void adjust_console_height(bool settings_transition = false);
 void queue_native_snapshot();
@@ -1871,7 +1921,7 @@ UINT current_modifiers() {
 bool digit_shortcut_allowed() {
     return g_state && IsWindowVisible(g_state->window) && IsWindowEnabled(g_state->window) &&
         !g_state->settings_visible && !g_state->modal_depth && !g_state->search_composing && !g_state->applying_item &&
-        g_state->replacement_slot<0 && !g_state->result_drag_armed;
+        g_state->replacement_slot < 0 && !g_state->result_drag_armed && !g_state->result_click_pending;
 }
 bool dispatch_digit_shortcut(WPARAM key, LPARAM flags, bool in_search, UINT message) {
     if(!digit_shortcut_allowed() || key<'1' || key>'9')return false;
@@ -1901,29 +1951,27 @@ bool try_digit_shortcut(WPARAM key, LPARAM flags, bool in_search, UINT message) 
     // The first, always-visible slot row owns bare digits on the empty home page.
     // It must not depend on enabling or binding the independent second strip.
     if (held==0 && (!in_search || !GetWindowTextLengthW(g_state->search))) {
-        if (!(flags & (1L << 30))) execute_slot(slot);
+        if (!(flags & (1L << 30))) {
+            if (g_state->settings.slots[slot].empty()) begin_slot_replacement(slot + 9);
+            else execute_slot(slot);
+        }
         return true;
     }
     if (!g_state->settings.show_slot_row) return false;
     const UINT required = modifier_from_text(g_state->settings.slot_row_modifier);
     if (required==0 || held != required) return false;
-    if (in_search && required == 0 && GetWindowTextLengthW(g_state->search) != 0) return false;
     if (g_state->settings.row_slots[static_cast<size_t>(slot)].empty()) {
-        if(!(flags&(1L<<30)))set_status(L"第二排该槽为空：拖入结果或右键绑定");return true;
+        if (!(flags & (1L << 30))) begin_slot_replacement(slot);
+        return true;
     }
     if (!(flags & (1L << 30))) execute_row_slot(slot);
     return true;
 }
 
 // Applies the Nth visible search result with the number keys 1-9.
-// Deliberately ignores the numeric keypad (VK_NUMPAD1..9): those keys are for typing
-// numbers into the search box, and applying an effect on a stray keypad press is not
-// what the user meant. Modifier keys also disqualify the press.
-// Returns true when the key was consumed.
+// The keypad remains text. Only the configured modifier activates a result.
 bool try_result_digit_shortcut(WPARAM key, LPARAM flags, bool in_search, UINT message) {
     if (!digit_shortcut_allowed() || !g_state->settings.result_digit_shortcut) return false;
-    if (in_search && modifier_from_text(g_state->settings.result_digit_modifier) == 0 &&
-        GetWindowTextLengthW(g_state->search) != 0) return false;
     // Only the main-row digits 1-9. The numeric keypad is deliberately excluded so it
     // always types plain numbers. The digit itself is fixed: only the modifier prefix
     // is configurable, because the numbering drawn on screen is the contract.
@@ -1939,14 +1987,12 @@ bool try_result_digit_shortcut(WPARAM key, LPARAM flags, bool in_search, UINT me
     const int offset = top == LB_ERR ? 0 : static_cast<int>(top);
     const int row = offset + static_cast<int>(key - '1');
     const LRESULT count = SendMessageW(g_state->results, LB_GETCOUNT, 0, 0);
-    if (count == LB_ERR || row >= static_cast<int>(count)) {
-        // No such result: consume the key anyway so the number never leaks into the
-        // search box, and tell the user why nothing happened.
-        if (in_search) {
-            set_status(L"搜索结果不足 " + std::to_wstring(row - offset + 1) + L" 条");
-            return true;
-        }
-        return false;
+    RECT bounds{}, client{};
+    if (row >= count || !GetClientRect(g_state->results, &client) ||
+        SendMessageW(g_state->results, LB_GETITEMRECT, row, reinterpret_cast<LPARAM>(&bounds)) == LB_ERR ||
+        bounds.top < 0 || bounds.bottom > client.bottom) {
+        set_status(L"当前未显示第 " + std::to_wstring(row - offset + 1) + L" 条，请先滚动列表");
+        return true;
     }
     if (flags & (1L << 30)) return true; // auto-repeat: consume, apply once
     SendMessageW(g_state->results, LB_SETCURSEL, static_cast<WPARAM>(row), 0);
@@ -2034,24 +2080,7 @@ bool point_in_search_surface(HWND hwnd, POINT point) {
 constexpr int kHotkeyPollTimerId = 0xB010;
 constexpr UINT kHotkeyPollIntervalMs = 15;
 
-void cycle_filter() {
-    // Cycle EVERY filter the dropdown offers, not the first three. The combo carries five
-    // entries (全部/效果/预设/收藏/最近), so a hard-coded %3 left 收藏 and 最近 unreachable
-    // by keyboard while the status line promised Tab cycling.
-    const LRESULT count = SendMessageW(g_state->filter, CB_GETCOUNT, 0, 0);
-    const LRESULT total = (count == CB_ERR || count <= 0) ? 1 : count;
-    const LRESULT selected = SendMessageW(g_state->filter, CB_GETCURSEL, 0, 0);
-    const LRESULT next = (selected == CB_ERR || selected < 0) ? 0 : (selected + 1) % total;
-    SendMessageW(g_state->filter, CB_SETCURSEL, next, 0);
-    populate_results(false, false);
-    // Announce the new filter. Switching to an empty 收藏 otherwise looks like the
-    // shortcut did nothing at all.
-    wchar_t label[64]{};
-    if (SendMessageW(g_state->filter, CB_GETLBTEXT, next, reinterpret_cast<LPARAM>(label)) != CB_ERR &&
-        label[0]) {
-        set_status(std::wstring(L"筛选：") + label);
-    }
-}
+#include "search_navigation.h"
 
 LRESULT CALLBACK search_edit_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) {
     return guarded_callback([&]() -> LRESULT {
@@ -2083,7 +2112,7 @@ LRESULT CALLBACK search_edit_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM
         RECT rect{};GetClientRect(hwnd,&rect);FillRect(dc,&rect,g_state->search_brush);
         const int saved=SaveDC(dc);
         const auto font = reinterpret_cast<HFONT>(SendMessageW(hwnd, WM_GETFONT, 0, 0));
-        SelectObject(dc,font ? font : g_state->font);SetBkMode(dc,TRANSPARENT);SetTextColor(dc,colors().hint);
+        SelectObject(dc,font ? font : g_state->font);SetBkMode(dc,TRANSPARENT);SetTextColor(dc,colors().muted);
         wchar_t cue[256]{};
         if(!SendMessageW(hwnd,EM_GETCUEBANNER,reinterpret_cast<WPARAM>(cue),256))
             wcscpy_s(cue,kSearchCue);
@@ -2097,8 +2126,9 @@ LRESULT CALLBACK search_edit_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM
     }
     if (message == WM_KEYUP || message == WM_SYSKEYUP || message == WM_KILLFOCUS)
         g_state->consumed_digit_scan = -1;
-    if (message == WM_KEYDOWN || message == WM_SYSKEYDOWN) {
-        if(wparam==VK_ESCAPE && cancel_slot_interaction())return 0;
+    if (!g_state->search_composing && message == WM_CHAR &&
+        (wparam == VK_RETURN || wparam == VK_ESCAPE || wparam == VK_TAB || wparam == 1 || wparam == 6)) return 0;
+    if (!g_state->search_composing && (message == WM_KEYDOWN || message == WM_SYSKEYDOWN)) {
         g_state->consumed_digit_scan = -1;
         // A character is suppressed only if this exact keydown queued/consumed a
         // shortcut. Nonempty search digits, Shift symbols and IME remain text.
@@ -2106,32 +2136,7 @@ LRESULT CALLBACK search_edit_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM
             g_state->consumed_digit_scan = static_cast<int>((lparam >> 16) & 0xff);
             return 0;
         }
-
-        if (wparam == VK_RETURN) {
-            execute_selected();
-            return 0;
-        }
-        if (wparam == VK_ESCAPE) {
-            // Escape used to close the palette even with text typed, so "let me retype
-            // this" threw the panel away. Clear the query first and only close when it is
-            // already empty; Esc therefore always means "undo one step".
-            if (GetWindowTextLengthW(hwnd) > 0) {
-                SetWindowTextW(hwnd, L"");
-                populate_results(true, true);
-                set_status(L"已清空搜索");
-            } else {
-                PostMessageW(GetParent(hwnd), WM_CLOSE, 0, 0);
-            }
-            return 0;
-        }
-        if (wparam == VK_DOWN) {
-            SetFocus(g_state->results);
-            return 0;
-        }
-        if (wparam == VK_TAB) {
-            cycle_filter();
-            return 0;
-        }
+        if (message == WM_KEYDOWN && result_navigation(wparam, lparam, true)) return 0;
     }
     if (message == WM_PAINT) {
 #ifdef XFX_CONSOLE_TEST
@@ -2156,7 +2161,7 @@ void finish_result_drag(bool commit) {
     g_state->result_drag_row=-1;g_state->result_drag_target=-1;
     g_state->result_release_seen=0;
     g_state->result_click_pending=false;g_state->result_click_row=-1;g_state->result_click_action=ResultAction::None;
-    stop_drag_poll();destroy_drag_ghost();repaint_slot_row_cells();
+    stop_drag_poll();destroy_drag_ghost();invalidate_drop_target(target);
     const HWND list=g_state->results;
     if (GetCapture()==list) ReleaseCapture();
     if (g_state->result_click_redraw_held) {
@@ -2167,12 +2172,13 @@ void finish_result_drag(bool commit) {
 }
 void handle_drag_poll() {
     if (!g_state) return;
-    if (!g_state->result_drag_armed) {stop_drag_poll();return;}
+    // Icons and empty slots hold redraw/capture too, but cannot start a drag.
+    if (!g_state->result_drag_armed && !g_state->result_click_pending) { stop_drag_poll(); return; }
     if (!IsWindowVisible(g_state->window) || !IsWindowEnabled(g_state->window) ||
         g_state->settings_visible || g_state->modal_depth || g_state->applying_item) {finish_result_drag(false);return;}
     update_result_drag_target();
     if(drag_button_is_held()) {g_state->result_release_seen=0;return;}
-    if(g_state->result_drag_target>=0) {finish_result_drag(true);return;}
+    if (g_state->result_drag_armed && g_state->result_drag_target >= 0) { finish_result_drag(true); return; }
     POINT cursor{};RECT bounds{};
     const bool inside=pointer_cursor_position(cursor)&&GetWindowRect(g_state->results,&bounds)&&PtInRect(&bounds,cursor);
     // A normal click's mouse-up has priority over a timer. If the host consumes it,
@@ -2187,6 +2193,11 @@ void handle_drag_poll() {
 
 LRESULT CALLBACK results_list_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) {
     return guarded_callback([&]() -> LRESULT {
+    // Keep one stable row lookup contract for clicks, menus, drag and keyboard.
+    if (message == LB_GETITEMDATA) {
+        if (!g_state || hwnd != g_state->results || wparam >= g_state->displayed_results.size()) return LB_ERR;
+        return reinterpret_cast<LRESULT>(g_state->displayed_results[wparam]);
+    }
     if (message == WM_ERASEBKGND) {
 #ifdef XFX_CONSOLE_TEST
         ++g_test_result_erase_count;
@@ -2240,7 +2251,17 @@ LRESULT CALLBACK results_list_proc(HWND hwnd, UINT message, WPARAM wparam, LPARA
     if (message == WM_MOUSEMOVE) {
         // A queued hover can arrive after the settings transaction hid this list.
         // Do not select a hidden row or re-add WS_VISIBLE through WM_SETREDRAW(TRUE).
-        if(g_state->settings_visible || !IsWindowVisible(hwnd))return 0;
+        if (g_state->settings_visible || !IsWindowVisible(hwnd)) return 0;
+        // Windows can synthesize WM_MOUSEMOVE on resize or a change of child HWND.
+        // Keep Enter aimed at the keyboard selection until the pointer actually moves.
+        if (g_state->stationary_pointer) {
+            POINT screen{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
+            ClientToScreen(hwnd, &screen);
+            const auto anchor = *g_state->stationary_pointer;
+            const auto tolerance = ui_px(2);
+            if (std::abs(screen.x - anchor.x) <= tolerance && std::abs(screen.y - anchor.y) <= tolerance) return 0;
+            g_state->stationary_pointer.reset();
+        }
         TRACKMOUSEEVENT tracking{sizeof(tracking), TME_LEAVE, hwnd, 0};
         TrackMouseEvent(&tracking);
         const LRESULT hit = SendMessageW(hwnd, LB_ITEMFROMPOINT, 0, lparam);
@@ -2249,7 +2270,6 @@ LRESULT CALLBACK results_list_proc(HWND hwnd, UINT message, WPARAM wparam, LPARA
         const auto previous_action = g_state->result_hover_action;
         const auto previous_row = g_state->result_hover_row;
         update_result_tooltip(action, row);
-        bool selection_changed = false;
         RECT previous_selection_rect{};
         RECT next_selection_rect{};
         if (row >= 0) {
@@ -2266,7 +2286,6 @@ LRESULT CALLBACK results_list_proc(HWND hwnd, UINT message, WPARAM wparam, LPARA
                     reinterpret_cast<LPARAM>(&next_selection_rect)) != LB_ERR;
                 if (has_previous_selection) InvalidateRect(hwnd, &previous_selection_rect, FALSE);
                 if (has_next_selection) InvalidateRect(hwnd, &next_selection_rect, FALSE);
-                selection_changed = true;
             }
         }
         if (previous_action != action || previous_row != row) {
@@ -2276,7 +2295,7 @@ LRESULT CALLBACK results_list_proc(HWND hwnd, UINT message, WPARAM wparam, LPARA
             if (row >= 0 && row != previous_row && SendMessageW(hwnd, LB_GETITEMRECT, row,
                 reinterpret_cast<LPARAM>(&dirty)) != LB_ERR) InvalidateRect(hwnd, &dirty, FALSE);
         }
-        if (selection_changed && !g_state->result_click_redraw_held) UpdateWindow(hwnd);
+        // Let WM_PAINT merge queued moves instead of stalling the next mouse event.
         // The owner-drawn list already updates selection and action hover
         // state above. Letting LISTBOX process every mouse move causes a full
         // row repaint and visible flashing over the search results.
@@ -2296,11 +2315,13 @@ LRESULT CALLBACK results_list_proc(HWND hwnd, UINT message, WPARAM wparam, LPARA
         // LISTBOX scrolls by invalidating and blitting several intermediate
         // regions. Hold redraw while the native control updates its index,
         // then present one complete owner-drawn frame.
+        if (g_state->settings_visible || g_state->result_click_redraw_held || !IsWindowVisible(hwnd)) return 0;
         SendMessageW(hwnd, WM_SETREDRAW, FALSE, 0);
         const LRESULT result = CallWindowProcW(g_results_proc, hwnd, message, wparam, lparam);
         SendMessageW(hwnd, WM_SETREDRAW, TRUE, 0);
+        select_visible_result(hwnd);
+        protect_result_selection();
         InvalidateRect(hwnd, nullptr, FALSE);
-        UpdateWindow(hwnd);
         return result;
     }
     if (message == WM_LBUTTONDOWN) {
@@ -2374,8 +2395,11 @@ LRESULT CALLBACK results_list_proc(HWND hwnd, UINT message, WPARAM wparam, LPARA
             const auto key=item_key(item);
             if(action==ResultAction::Pin)toggle_pinned(key);
             if(action==ResultAction::Favorite)toggle_favorite_key(key);
-            if(action==ResultAction::Shortcut)assign_next_slot();
-        } else if(action==ResultAction::None) execute_selected();
+            if(action==ResultAction::Shortcut){ if (g_state->replacement_slot >= 0) execute_selected(); else assign_next_slot(); }
+        } else if (action == ResultAction::None) {
+            if (shortcut_list_mode() && row < 9 && (wparam & MK_SHIFT)) begin_slot_replacement(9 + row);
+            else execute_selected();
+        }
         if(IsWindow(hwnd))InvalidateRect(hwnd,nullptr,FALSE);
         return 0;
     }
@@ -2412,19 +2436,31 @@ LRESULT CALLBACK results_list_proc(HWND hwnd, UINT message, WPARAM wparam, LPARA
         show_result_menu(hwnd,lparam);return 0;
     }
     if (message == WM_KEYDOWN || message == WM_SYSKEYDOWN) {
-        if(wparam==VK_ESCAPE && cancel_slot_interaction())return 0;
-        if(dispatch_digit_shortcut(wparam,lparam,false,message))return 0;
-        if (wparam == VK_RETURN) {
-            execute_selected();
+        g_state->consumed_digit_scan = -1;
+        if (dispatch_digit_shortcut(wparam,lparam,false,message)) {
+            g_state->consumed_digit_scan = static_cast<int>((lparam >> 16) & 0xff);
             return 0;
         }
-        if (wparam == VK_ESCAPE) {
-            PostMessageW(GetParent(hwnd), WM_CLOSE, 0, 0);
-            return 0;
+        if (message == WM_KEYDOWN && result_navigation(wparam, lparam, false)) return 0;
+    }
+    if (message == WM_KEYUP || message == WM_SYSKEYUP || message == WM_KILLFOCUS)
+        g_state->consumed_digit_scan = -1;
+    if ((message == WM_CHAR || message == WM_PASTE || message == WM_SYSCHAR) &&
+        !g_state->modal_depth && !g_state->applying_item && !g_state->result_click_pending && !g_state->result_drag_armed) {
+        if (wparam == VK_RETURN || wparam == VK_ESCAPE || wparam == VK_TAB) return 0;
+        // Mouse selection must not strand subsequent typing in LISTBOX type-ahead.
+        if (g_state->consumed_digit_scan == ((lparam >> 16) & 0xff)) {
+            g_state->consumed_digit_scan = -1; return 0;
         }
-        if (wparam == VK_TAB) {
-            cycle_filter();
-            return 0;
+        if (message == WM_SYSCHAR) return CallWindowProcW(g_results_proc, hwnd, message, wparam, lparam);
+        if (message == WM_PASTE || wparam == 22) { // Ctrl+V after selecting a row with the mouse
+            SetFocus(g_state->search);
+            return SendMessageW(g_state->search, WM_PASTE, 0, 0);
+        }
+        if (wparam >= 32 || wparam == VK_BACK) {
+            SetFocus(g_state->search);
+            SendMessageW(g_state->search, EM_SETSEL, -1, -1);
+            return SendMessageW(g_state->search, WM_CHAR, wparam, lparam);
         }
     }
     return CallWindowProcW(g_results_proc, hwnd, message, wparam, lparam);
@@ -2432,13 +2468,11 @@ LRESULT CALLBACK results_list_proc(HWND hwnd, UINT message, WPARAM wparam, LPARA
 }
 
 void clear_result_data() {
-    if (!g_state || !g_state->results) return;
-    const LRESULT count = SendMessageW(g_state->results, LB_GETCOUNT, 0, 0);
-    for (LRESULT i = 0; i < count; ++i) {
-        const LRESULT data = SendMessageW(g_state->results, LB_GETITEMDATA, i, 0);
-        if (data != LB_ERR && data != 0) delete reinterpret_cast<xfx::CatalogItem*>(data);
-    }
+    if (!g_state) return;
     g_state->displayed_results.clear();
+    g_state->displayed_home.clear();
+    g_state->displayed_engine.reset();
+    g_state->visible_slot_numbers.clear();
 }
 
 struct ListRedrawGuard {
@@ -2547,20 +2581,20 @@ ResultAction result_action_at_point(POINT point) {
     return ResultAction::None;
 }
 
-void update_result_tooltip(ResultAction action, int row) {
+void update_result_tooltip(ResultAction action, int row, bool mode_changed) {
     if (!g_state || !g_state->tooltip) return;
-    if (action == g_state->result_hover_action && row == g_state->result_hover_row) return;
+    if (!mode_changed && action == g_state->result_hover_action && row == g_state->result_hover_row) return;
     g_state->result_hover_action = action;
     g_state->result_hover_row = row;
     switch (action) {
     case ResultAction::Pin: g_state->result_tooltip = L"置顶排序 / 取消置顶排序"; break;
     case ResultAction::Favorite: g_state->result_tooltip = L"收藏 / 取消收藏"; break;
-    case ResultAction::Shortcut: g_state->result_tooltip = L"添加到设置中的下一个快捷槽"; break;
-    case ResultAction::None: g_state->result_tooltip = L"鼠标左键应用；右键打开更多操作"; break;
+    case ResultAction::Shortcut: g_state->result_tooltip = g_state->replacement_slot >= 0 ? L"绑定到正在编辑的槽位" : L"添加到第一排的下一个空槽"; break;
+    case ResultAction::None: g_state->result_tooltip = g_state->replacement_slot >= 0 ? L"点击绑定，不会应用到图层" : L"鼠标左键应用；右键打开更多操作"; break;
     }
     if (shortcut_list_mode() && row >= 0 && row < 9) {
         g_state->result_tooltip = L"快捷槽 " + std::to_wstring(row + 1) + L"：" + slot_display_label(row) +
-            L"\n左键应用；右键设置快捷槽";
+            (g_state->settings.slots[row].empty() ? L"\n点击搜索并绑定" : L"\n单击应用；Shift+单击替换；右键更多");
     }
     g_state->tooltip_texts[kResultTooltipId] = g_state->result_tooltip;
     TOOLINFOW tool{TTTOOLINFOW_V1_SIZE};
@@ -2577,10 +2611,9 @@ bool contains_key(const std::vector<std::wstring>& values, const std::wstring& k
 }
 
 bool shortcut_list_mode() {
-    wchar_t query[512] = {};
-    GetWindowTextW(g_state->search, query, 512);
-    // 设置只是隐藏现有结果，不改变底层列表的创建样式。
-    return g_state->replacement_slot<0 && !*query && filter_name() == L"全部";
+    // Called on every hover and layout. Do not copy the text or build a filter string.
+    return g_state->replacement_slot < 0 && GetWindowTextLengthW(g_state->search) == 0 &&
+        SendMessageW(g_state->filter, CB_GETCURSEL, 0, 0) <= 0;
 }
 
 void update_results_list_style(bool shortcut_mode) {
@@ -2597,8 +2630,8 @@ void update_results_list_style(bool shortcut_mode) {
         MapWindowPoints(nullptr,parent_window,reinterpret_cast<POINT*>(&bounds),2);
         // 先创建隐藏替代窗口；创建失败时仍保留旧结果、选择和行数据。
         const HWND replacement=CreateWindowExW(0,L"LISTBOX",L"",
-            WS_CHILD|LBS_NOTIFY|LBS_OWNERDRAWFIXED|LBS_HASSTRINGS|
-            (shortcut_mode?LBS_MULTICOLUMN:WS_VSCROLL),
+            WS_CHILD | LBS_NOTIFY | LBS_OWNERDRAWFIXED |
+            (shortcut_mode ? LBS_MULTICOLUMN | LBS_HASSTRINGS : WS_VSCROLL | LBS_NODATA),
             bounds.left,bounds.top,bounds.right-bounds.left,bounds.bottom-bounds.top,
             parent_window,reinterpret_cast<HMENU>(static_cast<INT_PTR>(kResultsId)),nullptr,nullptr);
         if(!replacement)throw std::runtime_error("无法创建搜索列表，原结果已保留");
@@ -2625,36 +2658,38 @@ void update_results_list_style(bool shortcut_mode) {
     // Rewriting it here used a different DPI rounding rule and invalidated its cache.
 }
 
-int recent_rank(const std::wstring& key) {
-    const auto found = std::find(g_state->settings.recent.begin(), g_state->settings.recent.end(), key);
-    return found == g_state->settings.recent.end()
-        ? 10000
-        : static_cast<int>(std::distance(g_state->settings.recent.begin(), found));
-}
-
-int pinned_rank(const std::wstring& key) {
-    const auto found = std::find(g_state->settings.pinned.begin(), g_state->settings.pinned.end(), key);
-    return found == g_state->settings.pinned.end()
-        ? 10000
-        : static_cast<int>(std::distance(g_state->settings.pinned.begin(), found));
-}
-
-void remember_recent(const xfx::CatalogItem& item) {
-    const std::wstring key = item_key(item);
+void remember_recent(const std::wstring& key) {
     auto& recent = g_state->settings.recent;
     recent.erase(std::remove(recent.begin(), recent.end(), key), recent.end());
     recent.insert(recent.begin(), key);
     if (recent.size() > 20) recent.resize(20);
 }
 
-void populate_results(bool resize_window, bool update_status) {
+void describe_results(const wchar_t* query, const std::wstring& filter, bool desired_shortcut_mode) {
+    const int rows = g_state->last_result_rows;
+    if (desired_shortcut_mode) {
+        set_status(L"1–9 执行快捷槽 · 点空槽绑定 · Tab 切换筛选");
+    } else if (!rows && !*query && filter == L"收藏") {
+        set_status(L"还没有收藏 · 点结果右侧的星标添加 · Esc 返回全部");
+    } else if (!rows && !*query && filter == L"最近") {
+        set_status(L"暂无最近使用 · 应用效果或预设后会出现在这里");
+    } else if (!rows) {
+        const std::wstring label = *query ? L"没有匹配「" + std::wstring(query) + L"」" : L"暂无" + filter;
+        set_status(label + (filter == L"全部" ? L" · 试试拼音或英文名" : L" · Tab 切换筛选"));
+    } else {
+        const auto count = L"命中 " + std::to_wstring(rows) + L" 条";
+        set_status(g_state->replacement_slot >= 0 ? count : count + L" · ↑↓ 选择 · Enter 应用 · Tab / Shift+Tab 筛选");
+    }
+}
+
+void populate_results(bool resize_window, bool update_status, bool preserve_selection, bool edit_only) {
     // Applying a menu command can synchronously close the palette before the
     // popup handler returns and requests a refresh. Its old HWNDs own no rows.
     if (!g_state || !IsWindow(g_state->search) || !IsWindow(g_state->results)) return;
     wchar_t query[512] = {};
     GetWindowTextW(g_state->search, query, 512);
     const std::wstring filter = filter_name();
-    const bool desired_shortcut_mode = shortcut_list_mode();
+    const bool desired_shortcut_mode = g_state->replacement_slot < 0 && !*query && filter == L"全部";
     const bool was_shortcut_mode = (GetWindowLongW(g_state->results, GWL_STYLE) & LBS_MULTICOLUMN) != 0;
     if(g_state->settings_visible){g_state->results_dirty=true;return;}
     // Pay first-use native creation before publishing the new result view. A
@@ -2665,115 +2700,88 @@ void populate_results(bool resize_window, bool update_status) {
     // A retry may create buttons while query/results/window dimensions are all
     // unchanged. It still needs one placement/show pass for the fresh HWNDs.
     if(!primary_was_initialized && g_state->primary_slots_initialized) g_state->layout_pending=true;
-    if(g_state->primary_slots_initialized) primary_ready=sync_primary_slot_controls() && primary_ready;
+    if (primary_was_initialized) primary_ready = sync_primary_slot_controls() && primary_ready;
 #ifdef XFX_CONSOLE_TEST
     ++g_test_search_count;
 #endif
     const bool list_style_changed = was_shortcut_mode != desired_shortcut_mode;
-    // 轻量候选只借用engine不可变目录；过滤在排序前，排序键每个候选只算一次。
+    // The nine shortcut cells have independent placeholder lifetimes. A search
+    // view instead borrows the immutable index; never allocate a CatalogItem per hit.
+    std::vector<xfx::CatalogItem> home;
     std::vector<const xfx::CatalogItem*> items;
-    std::vector<int> slots;
-    std::array<xfx::CatalogItem,9> empty_slots;
-    if(desired_shortcut_mode) {
-        items.reserve(9);slots.reserve(9);
-        for(size_t slot=0;slot<9;++slot) {
-            const auto& key=g_state->settings.slots[slot];
-            const auto* item=catalog_item_by_key(key);
-            if(!item) {
-                auto& empty=empty_slots[slot];empty.display_name=key.empty()?L"空":L"项目已失效";
-                empty.category=L"快捷槽";empty.item_type=L"empty";item=&empty;
+    if (desired_shortcut_mode) {
+        home.reserve(9); items.reserve(9);
+        for (const auto& key : g_state->settings.slots) {
+            if (const auto* item = catalog_item_by_key(key)) home.push_back(*item);
+            else {
+                auto& empty = home.emplace_back();
+                empty.display_name = key.empty() ? L"空" : L"项目已失效";
+                empty.category = L"快捷槽"; empty.item_type = L"empty";
             }
-            items.push_back(item);slots.push_back(static_cast<int>(slot));
+            items.push_back(&home.back());
         }
     } else {
-        const auto ranks=[](const std::vector<std::wstring>& values) {
-            std::map<std::wstring,int> result;
-            for(size_t index=0;index<values.size();++index)result.emplace(values[index],static_cast<int>(index));
-            return result;
-        };
-        const auto pinned=ranks(g_state->settings.pinned),recent=ranks(g_state->settings.recent);
-        const std::set<std::wstring> favorites(g_state->settings.favorites.begin(),g_state->settings.favorites.end());
-        const auto rank=[](const auto& values,const std::wstring& key){const auto found=values.find(key);return found==values.end()?10000:found->second;};
-        struct Ranked {const xfx::CatalogItem* item;int score,pinned,recent;bool favorite;size_t index;};
-        const auto matches=g_state->engine.search_candidates(query);
-        std::vector<Ranked> ordered;ordered.reserve(matches.size());
-        for(const auto& result:matches) {
-            const auto& item=*result.item;const auto key=item_key(item);
-            const bool favorite=favorites.find(key)!=favorites.end();const int recency=rank(recent,key);
-            if(filter==L"收藏" && !favorite)continue;
-            if(filter==L"最近" && recent.find(key)==recent.end())continue;
-            if((filter==L"效果" || filter==L"预设") && item.category!=filter)continue;
-            ordered.push_back({result.item,result.score,rank(pinned,key),recency,favorite,result.index});
-        }
-        std::sort(ordered.begin(),ordered.end(),[](const Ranked& a,const Ranked& b){
-            // 与旧score/name排序+stable用户排序相同；此前完全同名同分tie未定义，现在按目录索引稳定。
-            const auto ak=std::tuple(a.pinned>=10000,a.pinned,a.score,!a.favorite,a.recent);
-            const auto bk=std::tuple(b.pinned>=10000,b.pinned,b.score,!b.favorite,b.recent);
-            if(ak!=bk)return ak<bk;
-            if(a.item->display_name!=b.item->display_name)return a.item->display_name<b.item->display_name;
-            return a.index<b.index;
-        });
-        items.reserve(ordered.size());slots.reserve(ordered.size());
-        for(const auto& result:ordered){items.push_back(result.item);slots.push_back(-1);}
+        items = g_state->result_pages.lookup(g_state->engine, g_state->settings, query, filter);
     }
-    bool changed=list_style_changed || items.size()!=g_state->displayed_results.size() || slots!=g_state->visible_slot_numbers ||
-        SendMessageW(g_state->results,LB_GETCOUNT,0,0)!=static_cast<LRESULT>(items.size());
-    // A style flip alone is covered by list_style_changed. What is NOT covered is a content
-    // change that keeps the same row count: the home strip and a nine-row search both have
-    // nine rows, so comparing count + slots was not enough and the list kept the old
-    // "空" slot rows while claiming to show search results. Compare the items themselves.
-    if(!changed)for(size_t index=0;index<items.size();++index)
-        if(!g_state->displayed_results[index] || !items[index] ||
-           *items[index]!=*g_state->displayed_results[index]){changed=true;break;}
-
-    // 分配和标签计算都先完成，缩短LISTBOX禁绘区间。
-    std::vector<std::unique_ptr<xfx::CatalogItem>> row_data;
-    std::vector<std::wstring> labels;
-    if(changed) {
-        row_data.reserve(items.size());labels.reserve(items.size());
-        for(const auto* item:items) {
-            row_data.push_back(std::make_unique<xfx::CatalogItem>(*item));
-            labels.push_back(item_display_label(*item));
-        }
-    }
-    const bool restore_result_focus=GetFocus()==g_state->results;
+    const auto old_count = SendMessageW(g_state->results, LB_GETCOUNT, 0, 0);
+    const bool changed = list_style_changed || old_count != static_cast<LRESULT>(items.size()) ||
+        (desired_shortcut_mode ? home != g_state->displayed_home : items != g_state->displayed_results);
+    const bool restore_result_focus = GetFocus() == g_state->results;
+    // A pure query edit cannot change badges, labels or actions for identical rows.
+    const bool repaint = changed || !edit_only || g_state->results_dirty;
     SearchRedrawGuard surface_redraw(g_state->window);
-    if(changed) {
-        update_results_list_style(desired_shortcut_mode);
-        ListRedrawGuard redraw(g_state->results);
-        clear_result_data();SendMessageW(g_state->results,LB_RESETCONTENT,0,0);
-        g_state->visible_slot_numbers.clear();g_state->displayed_results.clear();
-        g_state->visible_slot_numbers.reserve(items.size());g_state->displayed_results.reserve(items.size());
-        for(size_t index=0;index<items.size();++index) {
-            const auto row=SendMessageW(g_state->results,LB_ADDSTRING,0,reinterpret_cast<LPARAM>(labels[index].c_str()));
-            if(row==LB_ERR || row==LB_ERRSPACE)throw std::runtime_error("无法更新搜索列表，请重试");
-            if(SendMessageW(g_state->results,LB_SETITEMDATA,row,reinterpret_cast<LPARAM>(row_data[index].get()))==LB_ERR)
-                throw std::runtime_error("无法设置搜索结果，请重试");
-            g_state->displayed_results.push_back(row_data[index].get());
-            row_data[index].release();g_state->visible_slot_numbers.push_back(slots[index]);
+    if (changed) {
+        LRESULT selection = 0, top = 0;
+        if (preserve_selection && !list_style_changed && !items.empty()) {
+            const auto previous = SendMessageW(g_state->results, LB_GETCURSEL, 0, 0);
+            if (previous >= 0 && static_cast<size_t>(previous) < g_state->displayed_results.size()) {
+                const auto* selected = g_state->displayed_results[previous];
+                const auto found = std::find(items.begin(), items.end(), selected);
+                selection = found == items.end() ? (std::min)(previous, static_cast<LRESULT>(items.size() - 1))
+                                                 : static_cast<LRESULT>(found - items.begin());
+                const auto offset = previous - SendMessageW(g_state->results, LB_GETTOPINDEX, 0, 0);
+                top = (std::max)(LRESULT{0}, selection - (std::max)(LRESULT{0}, offset));
+            }
         }
-        if(!g_state->displayed_results.empty())SendMessageW(g_state->results,LB_SETCURSEL,0,0);
+        update_results_list_style(desired_shortcut_mode);
+        const auto list = g_state->results;
+        ListRedrawGuard redraw(list);
+        if (desired_shortcut_mode) {
+            SendMessageW(list, LB_RESETCONTENT, 0, 0);
+            for (const auto* item : items) {
+                const auto label = item_display_label(*item);
+                if (SendMessageW(list, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label.c_str())) < 0)
+                    throw std::runtime_error("无法更新快捷槽，请重试");
+            }
+        } else if (list_style_changed || old_count != static_cast<LRESULT>(items.size())) {
+            // LBS_NODATA keeps native scrolling, selection and keyboard semantics.
+            // A single count change replaces N string allocations and 2N messages.
+            if (SendMessageW(list, LB_SETCOUNT, items.size(), 0) < 0) {
+                clear_result_data();
+                SendMessageW(list, LB_SETCOUNT, 0, 0);
+                throw std::runtime_error("无法更新搜索结果，请重试");
+            }
+        }
+        g_state->displayed_home = std::move(home);
+        g_state->displayed_engine = desired_shortcut_mode ? nullptr : g_state->engine;
+        g_state->displayed_results = std::move(items);
+        g_state->visible_slot_numbers = desired_shortcut_mode ? std::vector<int>{0,1,2,3,4,5,6,7,8} : std::vector<int>{};
+        if (!g_state->displayed_results.empty()) {
+            if (SendMessageW(list, LB_GETCURSEL, 0, 0) != selection) SendMessageW(list, LB_SETCURSEL, selection, 0);
+            if (!desired_shortcut_mode && SendMessageW(list, LB_GETTOPINDEX, 0, 0) != top)
+                SendMessageW(list, LB_SETTOPINDEX, top, 0);
+        }
     }
-    g_state->last_result_rows=static_cast<int>(SendMessageW(g_state->results,LB_GETCOUNT,0,0));
+    g_state->last_result_rows = static_cast<int>(g_state->displayed_results.size());
     g_state->results_dirty=false;
     // 即使调用方未要求resize，模式切换也要一次布局（高度可能恰好相同）。
     if(list_style_changed){g_state->layout_pending=true;g_state->geometry_paint_pending=true;}
     if(resize_window || list_style_changed)adjust_console_height();
-    // 标签没变但收藏/置顶/备注可变；仅令结果窗口失效，不碰其它控件。
-    g_state->results_paint_pending=true;
-    if(update_status) {
-        const int rows = g_state->last_result_rows;
-        if (rows == 0) {
-            wchar_t query[512]{};
-            GetWindowTextW(g_state->search, query, 512);
-            set_status(std::wstring(query[0] ? L"没有匹配「" : L"没有找到匹配项目") +
-                (query[0] ? std::wstring(query) + L"」" : std::wstring()) +
-                L" · 可试中文名、拼音、首字母或英文名");
-        } else {
-            set_status(L"命中 " + std::to_wstring(rows) + L" 条 · Enter 应用 · Tab 切换筛选 · 右键更多");
-        }
-    }
+    if (repaint) g_state->results_paint_pending = true;
+    if (update_status) describe_results(query, filter, desired_shortcut_mode);
     surface_redraw.finish();
+    if (changed && g_state->result_hover_row >= 0) update_result_tooltip(ResultAction::None, -1);
+    protect_result_selection();
     if(!primary_ready) set_status(L"快捷槽控件创建或同步失败；搜索结果仍可用，下次搜索将重试",true);
     if(restore_result_focus && list_style_changed && IsWindowVisible(g_state->results))SetFocus(g_state->results);
 }
@@ -2783,7 +2791,8 @@ void rebuild_customized_catalog() {
     g_state->catalog = g_state->base_catalog;
     xfx::apply_catalog_customizations(g_state->catalog, g_state->settings);
     for (auto& item : g_state->catalog) xfx::enrich_catalog_item(item);
-    g_state->engine = xfx::SearchEngine(g_state->catalog);
+    g_state->engine = std::make_shared<const xfx::SearchEngine>(g_state->catalog);
+    g_state->result_pages = {};
     g_state->results_dirty=true;
 }
 
@@ -2823,7 +2832,7 @@ void refresh_catalog() {
         std::ofstream report(fs::path(report_path.data()), std::ios::binary);
         report << "catalog=" << g_state->catalog.size() << "\n";
         for (const auto* query : {L"高斯模糊", L"gaosimohu", L"gsmh", L"saoguang", L"sg"}) {
-            const auto matches = g_state->engine.search(query);
+            const auto matches = g_state->engine->search(query);
             report << wide_to_utf8(query) << "=" << (matches.empty() ? "" : matches.front().item.match_name) << "\n";
         }
     }
@@ -2850,6 +2859,10 @@ bool g_test_native_apply_decline = false;
 int g_test_message_box_count = 0;
 #endif
 
+static constexpr bool host_in_interactive_loop(DWORD flags) {
+    return (flags & (GUI_INMOVESIZE | GUI_INMENUMODE | GUI_SYSTEMMENUMODE | GUI_POPUPMENUMODE)) != 0;
+}
+
 bool ae_modal_pending() {
 #ifdef XFX_CONSOLE_TEST
     if (g_test_force_modal) return *g_test_force_modal;
@@ -2863,13 +2876,8 @@ bool ae_modal_pending() {
     // loop on this thread. AEGP refuses scripting there, and the refusal arrives only after
     // the user dismisses the dialog, so the check must be made BEFORE the call.
     GUITHREADINFO thread_info{sizeof(GUITHREADINFO)};
-    constexpr DWORD kGuiInMenu = 0x00000004;      // GUITF_MENU
-    constexpr DWORD kGuiSysMenu = 0x00000008;     // GUITF_SYSMENU
-    constexpr DWORD kGuiModeMoveSize = 0x00000020;  // GUITF_INMOVESIZE
-    constexpr DWORD kGuiInResizeMove = 0x00000040;  // GUITF_INRESIZEMOVE
-    if (GetGUIThreadInfo(GetCurrentThreadId(), &thread_info) &&
-        (thread_info.flags & (kGuiInMenu | kGuiSysMenu | kGuiModeMoveSize | kGuiInResizeMove)) != 0) {
-        update_trace("modal-owner=menu flags=" + std::to_string(thread_info.flags));
+    if (GetGUIThreadInfo(GetCurrentThreadId(), &thread_info) && host_in_interactive_loop(thread_info.flags)) {
+        update_trace("modal-owner=interactive flags=" + std::to_string(thread_info.flags));
         return true;
     }
     struct Probe {
@@ -2915,22 +2923,28 @@ bool is_modal_script_rejection(const std::string& message) {
     if (message.empty()) return false;
     std::string lower = message;
     for (auto& ch : lower) ch = static_cast<char>(tolower(static_cast<unsigned char>(ch)));
-    // AE's Simplified-Chinese wording is "当模式对话框正在等待回应时，无法运行脚本".
-    // The previous needle spelled it 模态对话框 - one character apart - so it matched
-    // nothing and the retry never ran. Keep both spellings plus the action clause:
-    // matching any one of them is enough, and a false positive only delays an apply
-    // that would have failed anyway.
-    for (const char* needle : {
-             "modal dialog", "while a modal", "modal loop", "cannot run a script",
-             // 模式对话框 (what AE 25.4 actually prints)
-             "\xe6\xa8\xa1\xe5\xbc\x8f\xe5\xaf\xb9\xe8\xaf\x9d\xe6\xa1\x86",
-             // 模态对话框 (the other spelling)
-             "\xe6\xa8\xa1\xe6\x80\x81\xe5\xaf\xb9\xe8\xaf\x9d\xe6\xa1\x86",
-             // 无法运行脚本 (the action clause)
-             "\xe6\x97\xa0\xe6\xb3\x95\xe8\xbf\x90\xe8\xa1\x8c\xe8\x84\x9a\xe6\x9c\xac"}) {
+    // An ordinary file/permission error can also say “cannot run a script”.
+    // Only an explicit modal refusal is eligible for a retry.
+    for (const char* needle : {"modal dialog", "while a modal", "modal loop", "模式对话框", "模态对话框"}) {
         if (lower.find(needle) != std::string::npos) return true;
     }
     return false;
+}
+
+xfx::ScriptReply decode_host_script(const std::string& result, const std::string& error, bool failed) {
+    // Receiving our protocol means the script ran. Even ERROR or a host warning
+    // mentioning a dialog must never replay a mutation (especially PARTIAL).
+    const bool ran = result.starts_with("OK\t") || result.starts_with("PARTIAL\t") || result.starts_with("ERROR\t");
+    if (!ran && (is_modal_script_rejection(error) || is_modal_script_rejection(result)))
+        return {false, false, 0, "AE 对话框仍在等待响应，请关闭后重试", true};
+    auto reply = xfx::parse_script_reply(result);
+    if (failed) {
+        reply.succeeded = false;
+        if (reply.count) reply.partial = true;
+        if (!error.empty()) reply.message = error;
+        if (reply.message.empty()) reply.message = "AE 脚本执行失败";
+    }
+    return reply;
 }
 
 xfx::ScriptReply run_ae_script_now(const std::string& script, bool show_feedback);
@@ -3048,12 +3062,18 @@ struct PendingApply {
     // it DURING the host call to avoid AE redraw flicker); conflating the two made
     // "stay open after apply" also mean "stay visible while AE renders".
     bool close_after_apply = true;
+    std::uint64_t request_id = 0; // nonzero only for a ScriptUI toolbar request
+    std::uint64_t query_revision = 0;
+    ULONGLONG deferred_since = 0; // deadline belongs to this action, never to the next one
+    ULONGLONG unavailable_since = 0; // only while scripting is unavailable outside a real dialog
 };
 bool g_apply_runner_active=false;
 unsigned long long g_apply_handoff_generation=0;
 std::deque<PendingApply> g_pending_applies;
-// When the oldest staged request started waiting, so a host that never reports
-// readiness cannot stall the queue forever.
+constexpr size_t kApplyCapacity = 8;
+constexpr char kQueueBusy[] = "待处理操作已满，本次未加入，请稍后重试";
+xfx::BridgeCompletion bridge_script_result(const xfx::ScriptReply& reply, const std::wstring& success);
+// The time of the first blocked idle is used only to avoid duplicate feedback.
 ULONGLONG g_pending_apply_since = 0;
 // First moment the idle hook ran. AE's scripting engine is not fully usable in the very
 // first moments after startup, which is why the error appeared only on the first apply
@@ -3061,13 +3081,6 @@ ULONGLONG g_pending_apply_since = 0;
 ULONGLONG g_first_idle_tick = 0;
 // Number of consecutive idle callbacks where both readiness signals were clear.
 int g_apply_clear_streak = 0;
-// Set once a first apply has actually succeeded. Until then a host refusal is retried
-// silently rather than reported: on a fresh AE session the first scripting call is
-// routinely refused while AE is still settling after startup.
-bool g_first_apply_hint_shown = false;
-// How many times the startup apply has been re-queued. Bounded so a real failure still
-// surfaces instead of retrying forever.
-int g_first_apply_retries = 0;
 constexpr int kRequiredClearStreak = 3;
 constexpr ULONGLONG kStartupSettleMs = 1200;
 // How long a modal-script refusal is treated as "wait and retry". After a restart AE
@@ -3075,17 +3088,20 @@ constexpr ULONGLONG kStartupSettleMs = 1200;
 // must survive that quietly instead of showing an error the user never asked for.
 constexpr ULONGLONG kModalRetryBudgetMs = 20000;
 
-// Stages an apply for the next idle callback. Returns immediately.
-void stage_apply(std::string script, std::wstring item_key, bool remember, bool close_console,
-                 std::string native_match_name = {}, bool close_after_apply = true) {
-    if(g_pending_applies.size()>=8) {
-        // A hidden handoff owns its original window; never evict that in-flight front.
-        if(g_pending_applies.front().presentation_released)g_pending_applies.pop_back();
-        else g_pending_applies.pop_front();
+// Reserve the in-flight slot until the host returns: a modal retry goes back to
+// the front. Never silently discard an action that the user already submitted.
+bool stage_apply(std::string script, std::wstring item_key, bool remember, bool close_console,
+                 std::string native_match_name = {}, bool close_after_apply = true, std::uint64_t request_id = 0) {
+    if (g_pending_applies.size() + (g_apply_runner_active ? 1u : 0u) >= kApplyCapacity) {
+        set_status(utf8_to_wide(kQueueBusy));
+        return false;
     }
-    g_pending_applies.push_back({std::move(script), std::move(item_key), remember, close_console,
-        std::move(native_match_name)});
-    g_pending_applies.back().close_after_apply = close_after_apply;
+    PendingApply job{std::move(script), std::move(item_key), remember, close_console, std::move(native_match_name)};
+    job.close_after_apply = close_after_apply;
+    job.request_id = request_id;
+    if (g_state) job.query_revision = g_state->query_revision;
+    g_pending_applies.push_back(std::move(job));
+    return true;
 }
 
 // Public entry point for host work. Everything goes through the idle queue so no host
@@ -3093,7 +3109,7 @@ void stage_apply(std::string script, std::wstring item_key, bool remember, bool 
 // came from). The direct path is kept only for the idle runner itself.
 xfx::ScriptReply run_ae_script(const std::string& script, bool show_feedback) {
     if (!host_scripting_available() || ae_modal_pending()) {
-        stage_apply(script, L"", false, show_feedback);
+        if (!stage_apply(script, L"", false, show_feedback)) return {false, false, 0, kQueueBusy};
         xfx::ScriptReply deferred;
         deferred.pending = true;
         deferred.message = "AE 正在等待对话框关闭，操作已排队";
@@ -3102,10 +3118,26 @@ xfx::ScriptReply run_ae_script(const std::string& script, bool show_feedback) {
     return run_ae_script_now(script, show_feedback);
 }
 
+static DWORD foreground_process_id() {
+#ifdef XFX_CONSOLE_TEST
+    if (g_test_hotkey_foreground_process) return *g_test_hotkey_foreground_process;
+#endif
+    DWORD owner = 0;
+    GetWindowThreadProcessId(GetForegroundWindow(), &owner);
+    return owner;
+}
+
 // Executes one staged apply. Only called from the AEGP idle hook, which is the one
 // context where AE is guaranteed not to be inside a modal loop.
 bool run_pending_apply_on_idle() {
     if (g_pending_applies.empty()) return false;
+    // Do not tear down a new gesture while a previous click waits for AE.
+    if (g_state && (g_state->modal_depth || g_state->search_composing || g_state->result_click_pending ||
+                    g_state->result_drag_armed || g_state->replacement_slot >= 0)) {
+        g_pending_applies.front().unavailable_since = 0;
+        g_apply_clear_streak = 0;
+        return false;
+    }
     // Hold host work briefly after startup: AE's scripting engine is not ready in the
     // first moments, and reaching it too early is what produced the modal error on the
     // first apply of a session.
@@ -3117,29 +3149,27 @@ bool run_pending_apply_on_idle() {
     // Require a few consecutive clear idles before acting: AE briefly reports a usable
     // scripting state while a modal loop is still unwinding, and acting on that single
     // sample is what produced the intermittent refusal.
-    // A job that the AEGP layer suite can finish needs no scripting, so the scripting gate
-    // below must not hold it - that gate is exactly what a refused session trips.
-    const bool native_capable = !g_pending_applies.front().native_match_name.empty();
-    if (ae_modal_pending() || (!native_capable && !host_scripting_available())) {
+    auto& waiting = g_pending_applies.front();
+    const bool modal_block = ae_modal_pending();
+    const bool script_block = !modal_block && waiting.native_match_name.empty() && !host_scripting_available();
+    if (!script_block) waiting.unavailable_since = 0;
+    if (modal_block || script_block) {
         g_apply_clear_streak = 0;
-        const ULONGLONG now = GetTickCount64();
+        const auto now = GetTickCount64();
         if (!g_pending_apply_since) {
             g_pending_apply_since = now;
-            // Say once, in our own status line, that the work is waiting. This replaces
-            // the old "run it anyway after 20s" valve: running it during a modal loop is
-            // exactly the call AE answers with its own error dialog, which is the popup
-            // the user saw on the first apply after starting AE.
-            set_status(L"AE 正在等待对话框关闭，操作已排队");
+            set_status(modal_block ? L"AE 正在等待对话框关闭，操作已排队" : L"正在等待 AE 脚本服务恢复…");
         }
-        // No timeout. A modal loop either ends (and the apply runs) or the request stays
-        // queued; forcing it produces the host dialog, which is worse than waiting.
+        // A real modal loop has no deadline. Never force a script through it.
+        if (modal_block) return false;
+        if (!waiting.unavailable_since) waiting.unavailable_since = now;
+        if (now - waiting.unavailable_since < kModalRetryBudgetMs) return false;
+        // No dialog, but scripting stayed offline. Complete as a failure below
+        // without touching AE, hiding the palette, or replaying the action later.
+    } else if (++g_apply_clear_streak < kRequiredClearStreak) {
         return false;
     }
-    // Both signals clear on this idle; require a short streak so a transient "ready"
-    // report during modal teardown cannot slip through.
-    if(++g_apply_clear_streak<kRequiredClearStreak)return false;
-    auto& waiting=g_pending_applies.front();
-    if(!waiting.presentation_released && g_state && IsWindowVisible(g_state->window)) {
+    if (!script_block && !waiting.presentation_released && g_state && IsWindowVisible(g_state->window)) {
         // Release presentation in this callback, then return to AE's own loop.
         // No PeekMessage(all threads' windows)/Sleep/nested host message pump.
         waiting.presentation_released=true;waiting.presentation_window=g_state->window;
@@ -3153,24 +3183,17 @@ bool run_pending_apply_on_idle() {
     }
     g_apply_clear_streak = 0;
     g_pending_apply_since = 0;
+    struct RunnerGuard {
+        RunnerGuard() { g_apply_runner_active = true; }
+        ~RunnerGuard() { g_apply_runner_active = false; }
+    } running;
     auto job = std::move(g_pending_applies.front());
     g_pending_applies.pop_front();
-    // Hand keyboard state back before touching the host. AE refuses scripting while it
-    // believes a dialog of its own owns the modal loop; leaving our topmost palette as
-    // the foreground window is exactly the condition that reproduces the failure. This
-    // is released, not closed, so the palette returns afterwards.
-    const HWND console_window=job.presentation_released?job.presentation_window:(g_state?g_state->window:nullptr);
-    const bool console_was_visible=job.presentation_released?job.presentation_was_visible:(console_window && IsWindowVisible(console_window));
-    // Mark the apply as in flight BEFORE hiding the palette and pumping messages. The
-    // teardown path treats "hidden" as "the user closed it", so without this the queued
-    // close destroys the palette mid-apply and a failed apply loses the console.
+    // A visible palette was already hidden in a separate idle above. Repeating
+    // ShowWindow/ReleaseCapture here can cancel an unrelated host gesture.
+    const HWND console_window = job.presentation_released ? job.presentation_window : (g_state ? g_state->window : nullptr);
+    const bool console_was_visible = job.presentation_was_visible;
     if (g_state) g_state->applying_item = true;
-    // A drag cannot continue across the hide: the user cannot see the drop target, and the
-    // poll would bind from a cursor that has moved on. Cancel it here, before hiding.
-    if (g_state) finish_result_drag(false);
-    if (console_was_visible) ShowWindow(console_window, SW_HIDE);
-    if (GetCapture() == console_window || (console_window && IsChild(console_window, GetCapture())))
-        ReleaseCapture();
     ModalGuard modal;
     struct Presentation {
         HWND window = g_state ? g_state->window : nullptr;
@@ -3185,15 +3208,24 @@ bool run_pending_apply_on_idle() {
         bool deferred = false;
         ~Presentation() {
             if (!g_state) return;
-            if(deferred && IsWindow(window)){g_state->applying_item=true;return;}
+            if (deferred && IsWindow(window)) { g_state->applying_item = true; return; }
             g_state->applying_item = false;
             // Close only when the apply actually succeeded. A failure keeps the palette
             // open so the user still sees the search and the reason it failed.
             // Close here rather than posting WM_CLOSE: a queued close can outlive this
             // window and destroy a palette opened later in the same session.
             if (close_console && applied && IsWindow(window)) SendMessageW(window, WM_CLOSE, 0, 0);
-            else if (deferred && IsWindow(window)) return;
-            else if (was_visible && IsWindow(window)) show_console(true);
+            else if (was_visible && IsWindow(window)) {
+                // AE may finish after the user has started typing in another app.
+                // Leave the palette hidden until an explicit summon in that case.
+                const auto owner = foreground_process_id();
+                // A null foreground occurs during Alt+Tab, not just when AE hides us.
+                if (owner == GetCurrentProcessId()) show_console(true);
+                else if (g_state->settings.auto_close && !g_state->settings.fixed_window && g_pending_applies.empty())
+                    PostMessageW(window, WM_APP + 3, 0, 0);
+            }
+            else if (IsWindow(window) && !IsWindowVisible(window) && g_pending_applies.empty())
+                PostMessageW(window, WM_APP + 3, 0, 0);
         }
     } presentation;
     presentation.window=console_window;
@@ -3201,49 +3233,62 @@ bool run_pending_apply_on_idle() {
     // Hide-while-working is job.close_console; whether to CLOSE afterwards is a separate
     // decision, so a successful apply can keep the palette on screen.
     presentation.close_console = job.close_console && job.close_after_apply;
-    if (g_state) g_state->applying_item = true;
-    if (job.close_console && presentation.was_visible) {
-        if (g_state->tooltip) SendMessageW(g_state->tooltip, TTM_POP, 0, 0);
-        ShowWindow(presentation.window, SW_HIDE);
-    }
-    if (g_state) { g_state->ime.restore(); g_state->ime_session_active = false; }
+    if (g_state && !script_block) { g_state->ime.restore(); g_state->ime_session_active = false; }
     // Prefer the AEGP layer suite for a plain effect apply: AEGP_ExecuteScript is the call
     // that blocks the UI thread for over a minute before AE raises its modal-script dialog.
     // Only a "could not even begin" result falls back to the script below.
-    struct RunnerGuard {RunnerGuard(){g_apply_runner_active=true;}~RunnerGuard(){g_apply_runner_active=false;}} running;
     std::optional<xfx::ScriptReply> native_reply;
     if (!job.native_match_name.empty()) native_reply = try_native_apply_effect(job.native_match_name);
-    const auto reply = native_reply ? *native_reply : run_ae_script_now(job.script, false);
-    presentation.applied = reply.succeeded;
+    if (!native_reply && !job.native_match_name.empty()) {
+        // After declining once this is a script job, including on later retries.
+        job.native_match_name.clear();
+        if (!host_scripting_available()) {
+            job.unavailable_since = GetTickCount64();
+            g_pending_applies.push_front(std::move(job));
+            presentation.deferred = true;
+            return true;
+        }
+    }
+    auto reply = script_block
+        ? xfx::ScriptReply{false, false, 0, "AE 脚本服务未恢复，本次未执行，请稍后重试"}
+        : (native_reply ? *native_reply : run_ae_script_now(job.script, false));
     if (reply.pending) {
-        // The precheck inside run_ae_script_now parked it again; nothing to report yet.
-        // Keep the palette hidden until the retried attempt produces a real outcome.
-        if(g_pending_applies.size()>=8)g_pending_applies.pop_back();
+        const auto now = GetTickCount64();
+        if (!job.deferred_since) job.deferred_since = now;
+        if (now - job.deferred_since >= kModalRetryBudgetMs) {
+            reply = {false, false, 0, "AE 对话框仍在等待响应，请关闭后重试"};
+        }
+    }
+    if (reply.pending) {
         g_pending_applies.push_front(std::move(job));
-        presentation.deferred=true;return true;
+        presentation.deferred = true;
+        return true;
+    }
+    presentation.applied = reply.succeeded && !reply.partial;
+    if (job.request_id) {
+        xfx::script_bridge().complete(job.request_id, bridge_script_result(reply, L"快捷项已应用"));
     }
     if ((reply.succeeded || reply.count) && job.remember && !job.item_key.empty() && g_state) {
-        auto& recent = g_state->settings.recent;
-        recent.erase(std::remove(recent.begin(), recent.end(), job.item_key), recent.end());
-        recent.insert(recent.begin(), job.item_key);
-        if (recent.size() > 20) recent.resize(20);
+        remember_recent(job.item_key);
+        // Keep ordinary search order stable when chaining effects. Only history
+        // needs to move this item before the palette appears again.
+        if (presentation.was_visible && !presentation.close_console && IsWindow(console_window) &&
+            !g_state->settings_visible && filter_name() == L"最近") {
+            guarded_callback([]() -> LRESULT { populate_results(true, false, true); return 0; });
+        }
     }
-    if (reply.succeeded && !reply.partial) {
-        set_status(L"已应用到 " + std::to_wstring(reply.count) + L" 个所选图层 · Ctrl+Z 撤销", true);
-        g_first_apply_hint_shown = true;
-    } else if (!g_first_apply_hint_shown && g_first_apply_retries < 8 &&
-               is_modal_script_rejection(reply.message)) {
-        ++g_first_apply_retries;
-        // The very first apply of a session is the one AE refuses while it is still
-        // settling. A first-time user must see a wait, not an error: re-queue and keep
-        // waiting rather than reporting a failure that will not reproduce moments later.
-        if(g_pending_applies.size()>=8)g_pending_applies.pop_back();
-        g_pending_applies.push_front(job);
-        set_status(L"AE 正在准备，效果马上应用…");
-        presentation.deferred = presentation.was_visible;
+    if (presentation.applied) {
+        // Select only the original query. Never erase typing that arrived while
+        // the host was busy or steal a new search from another palette session.
+        if (g_state && job.remember && !job.request_id && presentation.was_visible && !presentation.close_console &&
+            !g_state->settings_visible && job.query_revision == g_state->query_revision &&
+            GetWindowTextLengthW(g_state->search) > 0) {
+            SendMessageW(g_state->search, EM_SETSEL, 0, -1);
+        }
+        set_status(L"已应用到 " + std::to_wstring(reply.count) + L" 个图层 · 在 AE 中按 Ctrl+Z 撤销", true);
     } else {
-        // Partial is not success: keep the palette open and name what failed.
-        set_status((reply.partial ? L"部分完成：" : L"操作失败：") + utf8_to_wide(reply.message.c_str()));
+        const auto prefix = reply.partial ? L"部分完成（" + std::to_wstring(reply.count) + L" 个图层）：" : L"操作失败：";
+        set_status(prefix + utf8_to_wide(reply.message.c_str()));
     }
     return true;
 }
@@ -3261,6 +3306,8 @@ std::optional<xfx::ScriptReply> try_native_apply_effect(const std::string& match
     if (g_test_native_apply) return *g_test_native_apply;
 #endif
     if (!g_basic || match_name.empty()) return std::nullopt;
+    bool attempted = false;
+    unsigned int applied = 0;
     try {
         AEGP_SuiteHandler suites(g_basic);
         AEGP_ItemH active_item = nullptr;
@@ -3317,37 +3364,36 @@ std::optional<xfx::ScriptReply> try_native_apply_effect(const std::string& match
             reply.message = "效果已不可用，请刷新索引: " + match_name;
             return reply;
         }
-        int applied = 0;
-        std::vector<std::wstring> problems;
-        // One undo step for the whole gesture, matching the scripting path exactly.
-        const A_Err undo_open = suites.UtilitySuite6()->AEGP_StartUndoGroup("XFXConsole 应用效果");
+        unsigned int failed = 0;
+        // Do not begin a multi-layer edit if AE cannot group it into one undo.
+        auto* utility = suites.UtilitySuite6();
+        if (utility->AEGP_StartUndoGroup("XFXConsole 应用效果") != A_Err_NONE)
+            return xfx::ScriptReply{false, false, 0, "无法创建撤销记录，未应用效果"};
+        struct UndoGuard {
+            decltype(utility) suite;
+            ~UndoGuard() { suite->AEGP_EndUndoGroup(); }
+        } undo{utility};
         for (A_u_long index = 0; index < selected; ++index) {
             AEGP_CollectionItemV2 entry{};
-            if (suites.CollectionSuite2()->AEGP_GetCollectionItemByIndex(selection, index, &entry)) continue;
+            if (suites.CollectionSuite2()->AEGP_GetCollectionItemByIndex(selection, index, &entry)) { ++failed; continue; }
             if (entry.type != AEGP_CollectionItemType_LAYER) continue;
             AEGP_EffectRefH applied_ref = nullptr;
-            const A_Err error = suites.EffectSuite4()->AEGP_ApplyEffect(
+            attempted = true;
+            const auto error = suites.EffectSuite4()->AEGP_ApplyEffect(
                 g_plugin_id, entry.u.layer.layerH, effect_key, &applied_ref);
-            if (error == A_Err_NONE && applied_ref) {
-                ++applied;
-                suites.EffectSuite4()->AEGP_DisposeEffect(applied_ref);
-            } else {
-                problems.push_back(L"AE 拒绝了其中一个图层");
-            }
+            if (error == A_Err_NONE && applied_ref) ++applied;
+            else ++failed;
+            if (applied_ref) suites.EffectSuite4()->AEGP_DisposeEffect(applied_ref);
         }
-        if (undo_open == A_Err_NONE) suites.UtilitySuite6()->AEGP_EndUndoGroup();
         update_trace("native-apply match=" + match_name + " layers=" + std::to_string(applied) +
-            " failed=" + std::to_string(problems.size()));
-        xfx::ScriptReply reply;
-        reply.succeeded = applied > 0;
-        reply.count = applied;
-        reply.partial = applied > 0 && !problems.empty();
-        if (applied == 0) reply.message = "AE 未能把效果添加到所选图层";
-        else if (!problems.empty()) reply.message = "部分图层未能应用效果";
+            " failed=" + std::to_string(failed));
+        xfx::ScriptReply reply{applied > 0, applied > 0 && failed > 0, applied, ""};
+        if (!applied) reply.message = attempted ? "AE 未能把效果添加到所选图层" : "请先选择一个或多个图层";
+        else if (failed) reply.message = "部分图层未能应用效果";
         return reply;
     } catch (...) {
-        // A missing suite or a host that refuses the call: nothing was changed, so the
-        // caller may use the scripting fallback.
+        // Once ApplyEffect has been called its side effects cannot be ruled out.
+        if (attempted) return xfx::ScriptReply{false, applied > 0, applied, "AE 应用中断，请检查已选图层"};
         update_trace("native-apply-unavailable");
         return std::nullopt;
     }
@@ -3389,7 +3435,7 @@ xfx::ScriptReply run_ae_script_now(const std::string& script, bool show_feedback
         // A call made then blocks the UI thread for a minute and only then reports the
         // refusal (measured 53 s in a real session), which is far worse than waiting.
         if (ae_modal_pending()) {
-            if (!g_apply_runner_active && g_pending_applies.size() < 8) g_pending_applies.push_back({script, L"", false, true, {}});
+            if (!g_apply_runner_active && !stage_apply(script, L"", false, true)) return {false, false, 0, kQueueBusy};
             xfx::ScriptReply deferred;
             deferred.pending = true;
             deferred.message = "AE 正在等待对话框关闭，操作已排队";
@@ -3405,48 +3451,12 @@ xfx::ScriptReply run_ae_script_now(const std::string& script, bool show_feedback
         update_trace("execute-end err=" + std::to_string(static_cast<int>(error)) +
             " ms=" + std::to_string(execute_elapsed) +
             " msg=" + script_error.substr(0, 160));
-        // AE refuses scripting while its own modal dialog is up. Detect that exact
-        // failure and park the script for the next idle callback instead of letting
-        // the host error dialog reach the user. Window-state probing alone cannot be
-        // trusted (the console may not exist yet on the very first use), so the
-        // rejection itself is the authoritative signal.
-        // Retry once on ANY scripting failure during the startup settle window: the host
-        // can reject the first call even when its probe said it was ready, and a single
-        // retry turns that into a brief delay instead of an error dialog.
-        const bool early_session = g_first_idle_tick &&
-            GetTickCount64() - g_first_idle_tick < 15000;
-        // The host reports this failure with a SUCCESS status and only the text says
-        // what happened, so the status code alone can never detect it. Check the text
-        // first; that is the only signal that ever fires for this case.
-        const bool modal_text = is_modal_script_rejection(script_error) ||
-            is_modal_script_rejection(result);
-        if (modal_text) update_trace("modal-rejection: " + script_error.substr(0, 200), true);
-        // Retry while the host is still unwinding its own dialog. This is the popup the
-        // user saw on the very first apply after starting AE: AE refuses the script,
-        // returns the refusal as text, and a single retry was not enough because the
-        // modal loop can outlive it by seconds. Retry on a wall-clock budget instead of
-        // a count - the idle hook fires many times per second.
-        static thread_local ULONGLONG g_modal_retry_since = 0;
-        const ULONGLONG retry_now = GetTickCount64();
-        if (modal_text) { if (!g_modal_retry_since) g_modal_retry_since = retry_now; }
-        else g_modal_retry_since = 0;
-        const bool retry_modal = modal_text && g_modal_retry_since &&
-            retry_now - g_modal_retry_since < kModalRetryBudgetMs;
-        if (retry_modal || (error && early_session)) {
-            if (result_handle) { try { suites.MemorySuite1()->AEGP_FreeMemHandle(result_handle); } catch (...) {} result_handle = nullptr; }
-            if (error_handle) { try { suites.MemorySuite1()->AEGP_FreeMemHandle(error_handle); } catch (...) {} error_handle = nullptr; }
-            if (!g_apply_runner_active && g_pending_applies.size() < 8) g_pending_applies.push_back({script, L"", false, true, {}});
-            xfx::ScriptReply deferred;
-            deferred.pending = true;
-            deferred.message = "AE 正在等待对话框关闭，操作已排队";
-            return deferred;
-        }
         if (result_handle) { suites.MemorySuite1()->AEGP_FreeMemHandle(result_handle); result_handle = nullptr; }
         if (error_handle) { suites.MemorySuite1()->AEGP_FreeMemHandle(error_handle); error_handle = nullptr; }
-        reply = xfx::parse_script_reply(result);
-        if (error) {
-            reply.succeeded = false;
-            reply.message = script_error.empty() ? "AE script execution failed" : script_error;
+        reply = decode_host_script(result, script_error, error != A_Err_NONE);
+        if (reply.pending && !g_apply_runner_active) {
+            if (!stage_apply(script, L"", false, true)) return {false, false, 0, kQueueBusy};
+            reply.message = "AE 正在等待对话框关闭，操作已排队";
         }
     } catch (...) {
         try {
@@ -3492,16 +3502,12 @@ void execute_layer_style(size_t index) {
     stage_apply(xfx::script_apply_layer_style(xfx::layer_styles[index].match_name), L"", false, true);
 }
 
-xfx::ScriptReply execute_item(const xfx::CatalogItem& selected_item) {
+xfx::ScriptReply execute_item(const xfx::CatalogItem& selected_item, std::uint64_t request_id = 0) {
     if (g_state->applying_item)
         return xfx::ScriptReply{false, false, 0, "An effect is already being applied"};
     if(g_state->replacement_slot>=0) {
         const bool saved=bind_slot_key(g_state->replacement_slot,item_key(selected_item));
-        if(saved) {
-            g_state->replacement_slot=-1;
-            SendMessageW(g_state->search,EM_SETCUEBANNER,FALSE,reinterpret_cast<LPARAM>(kSearchCue));
-            populate_results(false,false);set_status(L"快捷槽已绑定 · 可撤销",true);
-        }
+        if (saved) finish_slot_replacement(true);
         xfx::ScriptReply reply;reply.succeeded=saved;reply.message=saved?"快捷槽已绑定":"快捷槽未改变";return reply;
     }
     // Copy before executing: AE may pump messages while running ExtendScript.
@@ -3514,13 +3520,12 @@ xfx::ScriptReply execute_item(const xfx::CatalogItem& selected_item) {
     // from this window message is what intermittently hit AE's modal-script error.
     // hide while AE works, stay open afterwards: one summon can then apply several
     // effects in a row instead of closing after each one.
-    stage_apply(script, item_key(item), true, true,
-        item.item_type == L"effect" && override == g_state->settings.overrides.end()
-            ? item.match_name : std::string{}, /*close_after_apply=*/false);
-    xfx::ScriptReply staged;
-    staged.succeeded = true;
-    staged.message = "已排队应用";
-    return staged;
+    const auto native_name = item.item_type == L"effect" && override == g_state->settings.overrides.end()
+        ? item.match_name : std::string{};
+    if (!stage_apply(script, item_key(item), true, true, native_name, false, request_id))
+        return {false, false, 0, kQueueBusy};
+    set_status(L"正在等待 AE 应用…");
+    return {false, false, 0, "已排队应用", true};
 }
 
 fs::path capture_directory() {
@@ -4402,6 +4407,9 @@ void export_settings() {
 }
 
 bool execute_selected() {
+    if (!g_state || g_state->settings_visible || g_state->results_dirty || g_state->search_composing ||
+        g_state->applying_item || g_state->result_drag_armed || g_state->result_click_pending ||
+        !IsWindowVisible(g_state->results)) return false;
     const LRESULT selected = SendMessageW(g_state->results, LB_GETCURSEL, 0, 0);
     if (selected == LB_ERR) {
         set_status(L"请先选择一个项目");
@@ -4411,10 +4419,11 @@ bool execute_selected() {
     if (data == LB_ERR || data == 0) return false;
     const auto* item = reinterpret_cast<const xfx::CatalogItem*>(data);
     if (item->item_type == L"empty") {
-        set_status(L"该快捷槽为空，请先绑定一个效果或预设");
+        if (shortcut_list_mode() && selected < 9) begin_slot_replacement(9 + static_cast<int>(selected));
         return false;
     }
-    return execute_item(*item).succeeded;
+    const auto reply = execute_item(*item);
+    return reply.pending || reply.succeeded;
 }
 
 #include "slot_workflow.h"
@@ -4433,11 +4442,7 @@ void assign_row_slot_dragged(int slot, int row, std::wstring key) {
     if(g_state->replacement_slot>=0 && slot!=g_state->replacement_slot) {
         set_status(L"正在替换指定槽位，请拖到该槽或按Esc取消");return;
     }
-    if(bind_slot_key(slot,key) && g_state->replacement_slot>=0) {
-        g_state->replacement_slot=-1;
-        SendMessageW(g_state->search,EM_SETCUEBANNER,FALSE,reinterpret_cast<LPARAM>(kSearchCue));
-        populate_results(false,false);set_status(L"快捷槽已绑定 · 可撤销",true);
-    }
+    if (bind_slot_key(slot,key) && g_state->replacement_slot >= 0) finish_slot_replacement(true);
 }
 
 xfx::ScriptReply execute_row_slot(int slot) {
@@ -4451,9 +4456,7 @@ xfx::ScriptReply execute_row_slot(int slot) {
         failure.message = wide_to_utf8(L"第二行快捷栏这一格是空的，请先绑定一个效果或预设");
         return failure;
     }
-    for (const auto& item : g_state->catalog) {
-        if (item_key(item) == key) return execute_item(item);
-    }
+    if (const auto* item = catalog_item_by_key(key)) return execute_item(*item);
     set_status(L"第二行快捷栏中的项目已失效，请重新绑定");
     return failure;
 }
@@ -4465,7 +4468,7 @@ void assign_row_slot(int slot) {
     assign_row_slot_dragged(slot,static_cast<int>(row));
 }
 
-xfx::ScriptReply execute_slot(int slot) {
+xfx::ScriptReply execute_slot(int slot, std::uint64_t request_id) {
     xfx::ScriptReply failure;
     failure.message = wide_to_utf8(L"快捷槽中的项目已失效，请重新绑定");
     if(g_state->replacement_slot>=0){set_status(L"请点击搜索结果完成替换，Esc取消");return failure;}
@@ -4475,11 +4478,7 @@ xfx::ScriptReply execute_slot(int slot) {
         set_status(L"该快捷槽为空：拖入搜索结果，或右键选择绑定");
         failure.message = wide_to_utf8(L"该快捷槽为空，请先绑定一个效果或预设"); return failure;
     }
-    for (const auto& item : g_state->catalog) {
-        if (item_key(item) == key) {
-            return execute_item(item);
-        }
-    }
+    if (const auto* item = catalog_item_by_key(key)) return execute_item(*item, request_id);
     set_status(L"快捷槽中的项目已失效，请重新绑定");
     return failure;
 }
@@ -4498,7 +4497,7 @@ void assign_next_slot() {
             return;
         }
     }
-    set_status(L"快捷槽已全部占用，请使用 Ctrl+Shift+数字 覆盖");
+    set_status(L"第一排已满 · 右键要更换的格子，选择「替换」");
 }
 
 void toggle_favorite_key(const std::wstring& key) {
@@ -4514,7 +4513,7 @@ void toggle_favorite_key(const std::wstring& key) {
     }
     persist_settings(updated);
     g_state->settings = std::move(updated);
-    populate_results();
+    populate_results(true, false, true);
     set_status(adding?L"已加入收藏":L"已取消收藏",true);
 }
 
@@ -4542,7 +4541,7 @@ void toggle_pinned(const std::wstring& key) {
     }
     persist_settings(updated);
     g_state->settings = std::move(updated);
-    populate_results();
+    populate_results(true, false, true);
     set_status(adding?L"已置顶排序":L"已取消置顶排序",true);
 }
 
@@ -4899,7 +4898,7 @@ void show_result_menu(HWND hwnd, LPARAM location) {
         if (GetOpenFileNameW(&dialog))
             persist_settings_update([&](xfx::Settings& settings) { settings.overrides[key] = filename.data(); });
     }
-    if (command) populate_results();
+    // Each list-changing command already publishes once and sets actionable feedback.
 }
 
 void adjust_console_height(bool settings_transition) {
@@ -4908,8 +4907,9 @@ void adjust_console_height(bool settings_transition) {
     const DWORD style = GetWindowLongW(hwnd, GWL_STYLE);
     const LRESULT count = SendMessageW(g_state->results, LB_GETCOUNT, 0, 0);
     // The settings page hides the list, so it must not reserve result-row height.
+    const bool home = !g_state->settings_visible && shortcut_list_mode();
     const int rows = g_state->settings_visible ? 0
-        : shortcut_list_mode() ? 1
+        : home ? 1
         : static_cast<int>((std::max)(static_cast<LRESULT>(1),
             (std::min)(count, static_cast<LRESULT>(8))));
     RECT client{}; GetClientRect(hwnd, &client);
@@ -4918,18 +4918,19 @@ void adjust_console_height(bool settings_transition) {
     // status line, then whatever the settings page adds. While the settings page is
     // open the list and both strips are hidden, so none of them may reserve space.
     const int list_part = g_state->settings_visible ? 0
-        : shortcut_list_mode() ? kShortcutHeight : rows * kResultHeight;
+        : home ? kShortcutHeight : rows * kResultHeight;
     const int style_part = g_state->settings_visible ? 0 : kLayerStyleRowHeight;
     const int favourites_part = (!g_state->settings_visible && g_state->settings.show_slot_row)
         ? kSlotRowHeight : 0;
     // The first strip is always on screen while searching, so its row is always reserved.
     const int first_strip_part =
-        (g_state->settings_visible || shortcut_list_mode()) ? 0 : kSlotStripRowHeight;
+        (g_state->settings_visible || home) ? 0 : kSlotStripRowHeight;
     RECT desired{0, 0, client.right, static_cast<LONG>((56 + list_part + style_part +
         favourites_part + first_strip_part + 22 + g_state->settings_extent)*scale)};
     AdjustWindowRectEx(&desired, style, FALSE, GetWindowLongW(hwnd, GWL_EXSTYLE));
     int height = desired.bottom - desired.top;
     RECT current{}; GetWindowRect(hwnd, &current);
+    if (!settings_transition && current.bottom - current.top == height) return;
     MONITORINFO monitor{sizeof(monitor)};
     GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &monitor);
     // Never grow past the work area. On a 1366x768 laptop at 150 % the results, style row
@@ -4954,26 +4955,9 @@ void adjust_console_height(bool settings_transition) {
     }
 }
 
-void apply_button_region(HWND button) {
-#ifdef XFX_CONSOLE_TEST
-    TestPhase profile_phase("button-region");
-#endif
-    if (!IsWindow(button)) return;
-    RECT rect{};
-    GetClientRect(button, &rect);
-    const auto old_width = reinterpret_cast<INT_PTR>(GetPropW(button, L"XFXButtonRegionWidth"));
-    const auto old_height = reinterpret_cast<INT_PTR>(GetPropW(button, L"XFXButtonRegionHeight"));
-    if (old_width == rect.right && old_height == rect.bottom) return;
-    const int diameter = ui_px(8);
-    HRGN region = CreateRoundRectRgn(0, 0, rect.right + 1, rect.bottom + 1, diameter, diameter);
-    if (region) {
-        if (SetWindowRgn(button, region, FALSE)) {
-            SetPropW(button, L"XFXButtonRegionWidth", reinterpret_cast<HANDLE>(static_cast<INT_PTR>(rect.right)));
-            SetPropW(button, L"XFXButtonRegionHeight", reinterpret_cast<HANDLE>(static_cast<INT_PTR>(rect.bottom)));
-        } else DeleteObject(region);
-    }
-}
-
+// Owner-drawn buttons already paint their complete AA contour over the page color.
+// Native per-button regions clip the edge twice and make every page swap recompose
+// dozens of nonrectangular children. Only the top-level and popups need shaped hit tests.
 void fit_combo_face_height(HWND combo, int target_height) {
 #ifdef XFX_CONSOLE_TEST
     TestPhase profile_phase("combo-height");
@@ -4993,6 +4977,27 @@ void fit_combo_face_height(HWND combo, int target_height) {
 }
 
 namespace combo_surface { HWND window(HWND combo);void close(HWND popup,bool commit,bool notifications); }
+// Share the exact layout width during creation: native ComboBox resizes its
+// owned ComboLBox on every WM_SIZE even when the popup is not visible.
+int settings_field_width(int width) {
+    return (std::max)(1, width - 16 - 2 * 12 - (width < 440 ? 96 : 112) - 8);
+}
+
+// Use the same rounding on initial creation and later reflows. Creating the
+// eighteen home buttons at 0x0 would otherwise trigger a second native resize.
+RECT control_bounds(double scale, int x, int y, int w, int h) {
+    const int left = static_cast<int>(x * scale), top = static_cast<int>(y * scale);
+    return {left, top, left + static_cast<int>((std::max)(1, w) * scale),
+                       top + static_cast<int>((std::max)(1, h) * scale)};
+}
+
+RECT strip_cell(double scale, int inner, size_t index, int row_top, bool style) {
+    const int left = 8 + static_cast<int>(index) * inner / 9;
+    const int right = 8 + static_cast<int>(index + 1) * inner / 9;
+    return style ? control_bounds(scale, left, row_top + 4, right - left - 3, 28)
+                 : control_bounds(scale, left, row_top + 2, right - left, kShortcutHeight);
+}
+
 void layout_controls(HWND hwnd) {
     // Covers direct model/filter/replacement relayouts as well as EN_CHANGE.
     // ensure catches allocation failures itself: this function is also reached
@@ -5011,7 +5016,7 @@ void layout_controls(HWND hwnd) {
     const int width = static_cast<int>(rect.right / scale), height = static_cast<int>(rect.bottom / scale);
     const int margin = 8, inner = width - 16;
     // 同一父窗口的几何和显隐一次提交，避免逐个ShowWindow/MoveWindow触发同步布局和中间帧。
-    struct Placement { HWND child{}; RECT bounds{}; bool moving=false; std::optional<bool> visible; };
+    struct Placement { HWND child{}; RECT bounds{}; bool moving=false, resizing=false; std::optional<bool> visible; };
     std::vector<Placement> placements;placements.reserve(64);
     std::vector<std::pair<HWND,int>> combo_heights;
     const auto pending=[&](HWND child)->Placement& {
@@ -5025,21 +5030,23 @@ void layout_controls(HWND hwnd) {
         MapWindowPoints(nullptr,hwnd,reinterpret_cast<POINT*>(&current),2);
         if(EqualRect(&current,&desired))return;
         auto& value=pending(child);value.bounds=desired;value.moving=true;
+        value.resizing = (current.right-current.left != desired.right-desired.left ||
+                          current.bottom-current.top != desired.bottom-desired.top);
         if(child==g_state->light_theme || child==g_state->ime_mode_combo ||
            child==g_state->slot_row_key || child==g_state->result_digit_key)
             combo_heights.push_back({child,desired.bottom-desired.top});
     };
     const auto move=[&](HWND child,int x,int y,int w,int h) {
-        const int left=static_cast<int>(x*scale),top=static_cast<int>(y*scale);
-        place(child,{left,top,left+static_cast<int>((std::max)(1,w)*scale),top+static_cast<int>((std::max)(1,h)*scale)});
+        place(child, control_bounds(scale, x, y, w, h));
     };
     const auto show=[&](HWND child,bool visible) {
         if(!IsWindow(child))return;
+        if (((GetWindowLongPtrW(child, GWL_STYLE) & WS_VISIBLE) != 0) == visible) return;
         if(!visible) {
             if(const HWND popup=combo_surface::window(child))combo_surface::close(popup,false,true);
             if(GetFocus()==child && IsWindowVisible(g_state->search))SetFocus(g_state->search);
         }
-        if(((GetWindowLongPtrW(child,GWL_STYLE)&WS_VISIBLE)!=0)!=visible)pending(child).visible=visible;
+        pending(child).visible = visible;
     };
     const auto toolbar_bounds=toolbar_layout(hwnd);
     g_state->search_surface_bounds=toolbar_bounds.search_surface;
@@ -5063,8 +5070,7 @@ void layout_controls(HWND hwnd) {
     const int footer = g_state->settings_visible ? 56
                                                  : height - 22 - g_state->settings_extent;
     const int styles_top = footer - kLayerStyleRowHeight;
-    // Both bound-slot rows sit directly above the style row. The first strip (Ctrl+1..9)
-    // is always shown; the second strip stays optional.
+    // First strip = bare 1–9. Second strip = configured modifier + digit.
     const bool first_strip = !g_state->settings_visible && !shortcut_list_mode();
     const bool favourites_row = g_state->settings.show_slot_row && !g_state->settings_visible;
     const int slot_row_height = favourites_row ? kSlotRowHeight : 0;
@@ -5082,10 +5088,7 @@ void layout_controls(HWND hwnd) {
     }
     if (first_strip) {
         for (size_t index = 0; index < g_state->slot_buttons.size(); ++index) {
-            const int left = margin + static_cast<int>(index) * inner / 9;
-            const int right = margin + static_cast<int>(index + 1) * inner / 9;
-            move(g_state->slot_buttons[index], left, first_strip_top + 2, right - left,
-                 kShortcutHeight);
+            place(g_state->slot_buttons[index], strip_cell(scale, inner, index, first_strip_top, false));
             show(g_state->slot_buttons[index],true);
         }
     } else {
@@ -5093,9 +5096,7 @@ void layout_controls(HWND hwnd) {
     }
     if (favourites_row) {
         for (size_t index = 0; index < g_state->slot_row_buttons.size(); ++index) {
-            const int left = margin + static_cast<int>(index) * inner / 9;
-            const int right = margin + static_cast<int>(index + 1) * inner / 9;
-            move(g_state->slot_row_buttons[index], left, slot_row_top + 2, right - left, kShortcutHeight);
+            place(g_state->slot_row_buttons[index], strip_cell(scale, inner, index, slot_row_top, false));
             show(g_state->slot_row_buttons[index],true);
         }
     } else {
@@ -5107,9 +5108,7 @@ void layout_controls(HWND hwnd) {
     // panel, and leaving it there makes the settings grid look like it has leftovers.
     const bool show_style_strip = !g_state->settings_visible;
     for (size_t index = 0; index < g_state->layer_style_buttons.size(); ++index) {
-        const int left = margin + static_cast<int>(index) * inner / 9;
-        const int right = margin + static_cast<int>(index + 1) * inner / 9;
-        if(show_style_strip)move(g_state->layer_style_buttons[index],left,styles_top+4,right-left-3,28);
+        if (show_style_strip) place(g_state->layer_style_buttons[index], strip_cell(scale, inner, index, styles_top, true));
         show(g_state->layer_style_buttons[index],show_style_strip);
     }
     const bool narrow = width < 440;
@@ -5126,7 +5125,7 @@ void layout_controls(HWND hwnd) {
     const int gutter = inner - pad * 2;          // usable width
     const int label_w = narrow ? 96 : 112;        // caption column
     const int control_x = pad + label_w + 8;      // control column starts here
-    const int control_w = gutter - label_w - 8;   // and spans to the right edge
+    const int control_w = settings_field_width(width);
     const int gap = 8;
     int cursor = 10;
     const auto next_row = [&](int height) {
@@ -5194,15 +5193,16 @@ void layout_controls(HWND hwnd) {
     } else if (IsWindow(g_state->update_button)) {
         show(g_state->update_button,false);
     }
-    const int update_width = update_in_footer ? 132 : 0;
-    const int version_width = ui_px(46);
+    const int update_width = update_in_footer && !g_state->settings_visible ? 132 : 0;
+    const int version_width = 54; // move() scales logical units once
     const int undo_width=IsWindowVisible(g_state->undo_slot_button)?52:0;
     move(g_state->status,8,height-20,(std::max)(20,inner-update_width-version_width-undo_width),18);
     move(g_state->undo_slot_button,inner+8-version_width-update_width-52,height-22,48,20);
     move(g_state->version_label,inner+8-version_width,height-20,version_width,18);
     const auto apply=[&](const Placement& value,HDWP batch)->HDWP {
         UINT flags=SWP_NOACTIVATE|SWP_NOZORDER|SWP_NOOWNERZORDER|SWP_NOREDRAW;
-        if(!value.moving)flags|=SWP_NOMOVE|SWP_NOSIZE;
+        if (!value.moving) flags |= SWP_NOMOVE;
+        if (!value.resizing) flags |= SWP_NOSIZE;
         if(value.visible.has_value())flags|=*value.visible?SWP_SHOWWINDOW:SWP_HIDEWINDOW;
         const auto& rect=value.bounds;
         if(batch)return DeferWindowPos(batch,value.child,nullptr,rect.left,rect.top,rect.right-rect.left,rect.bottom-rect.top,flags);
@@ -5219,14 +5219,6 @@ void layout_controls(HWND hwnd) {
         RedrawWindow(value.child,nullptr,nullptr,RDW_INVALIDATE|RDW_FRAME|RDW_NOERASE);
     for(const auto& [combo,target]:combo_heights)fit_combo_face_height(combo,target);
     fit_combo_face_height(g_state->filter,toolbar_bounds.filter.bottom-toolbar_bounds.filter.top);
-    for(HWND button:g_state->slot_buttons)apply_button_region(button);
-    for(HWND button:g_state->slot_row_buttons)apply_button_region(button);
-    for(HWND button:g_state->layer_style_buttons)apply_button_region(button);
-    for (HWND button : {g_state->capture, g_state->preferences,
-                        g_state->refresh, g_state->dictionary,
-                        g_state->import_settings, g_state->export_settings, g_state->update_button,
-                        g_state->export_log_button})
-        apply_button_region(button);
     // NOREDRAW batching suppressed native child repaint. Invalidate the children
     // whose geometry/visibility actually changed, not the unchanged toolbar/filter.
     for(const auto& value:placements)
@@ -5293,8 +5285,14 @@ void draw_toolbar_icon(HDC dc,const RECT& rect,int id) {
 }
 
 void create_control(HWND parent, HWND* target, const wchar_t* class_name,
-                    const wchar_t* text, DWORD style, int id) {
-    *target = CreateWindowExW(0, class_name, text, style, 0, 0, 0, 0, parent,
+                    const wchar_t* text, DWORD style, int id, RECT bounds = {}) {
+    if (id != kFilterId && lstrcmpW(class_name, L"COMBOBOX") == 0) {
+        RECT client{}; GetClientRect(parent, &client);
+        const auto scale = g_state->ui_dpi / 96.0;
+        bounds = control_bounds(scale, 0, 0, settings_field_width(static_cast<int>(client.right / scale)), 28);
+    }
+    *target = CreateWindowExW(0, class_name, text, style, bounds.left, bounds.top,
+                              bounds.right - bounds.left, bounds.bottom - bounds.top, parent,
                               reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), nullptr, nullptr);
     set_font(*target);
     if(id==kStatusId && g_state->status_font) SendMessageW(*target,WM_SETFONT,reinterpret_cast<WPARAM>(g_state->status_font),TRUE);
@@ -5316,10 +5314,22 @@ ComboFaceContent combo_face_content(HDC dc,RECT rect,int dpi,const wchar_t* labe
 // list that Windows sized to nothing (the white 2-pixel bar that was reported) still shows
 // its rows. Lowering the maximum only makes a long list scroll; it never hides rows.
 constexpr UINT kFixComboPopupHeight = WM_APP + 0x21;
+constexpr UINT kReturnFilterFocus = WM_APP + 0x22;
 void size_combo_popup(HWND combo);
 
 void draw_combo_face(HWND hwnd,HDC target) {
     RECT rect{};GetClientRect(hwnd,&rect);
+    const auto selection = SendMessageW(hwnd, CB_GETCURSEL, 0, 0);
+    std::wstring label;
+    if(selection>=0) {
+        const auto length=SendMessageW(hwnd,CB_GETLBTEXTLEN,selection,0);
+        if(length>=0 && length<=32768) {
+            label.resize(static_cast<size_t>(length)+1);
+            SendMessageW(hwnd,CB_GETLBTEXT,selection,reinterpret_cast<LPARAM>(label.data()));label.resize(static_cast<size_t>(length));
+        }
+    }
+    const bool stable = IsWindowEnabled(hwnd) && GetFocus() != hwnd;
+    if (stable && replay_face(hwnd, target, rect, label)) return;
     BufferedSurface frame(target,rect,hwnd);HDC dc=frame.dc();
     const int saved=SaveDC(dc);
     const auto& c = colors();
@@ -5332,15 +5342,6 @@ void draw_combo_face(HWND hwnd,HDC target) {
         GetFocus() == hwnd ? c.accent : c.divider);
     SelectObject(dc, g_state->font);
     SetBkMode(dc, TRANSPARENT); SetTextColor(dc, IsWindowEnabled(hwnd) ? c.text : c.disabled);
-    const auto selection = SendMessageW(hwnd, CB_GETCURSEL, 0, 0);
-    std::wstring label;
-    if(selection>=0) {
-        const auto length=SendMessageW(hwnd,CB_GETLBTEXTLEN,selection,0);
-        if(length>=0 && length<=32768) {
-            label.resize(static_cast<size_t>(length)+1);
-            SendMessageW(hwnd,CB_GETLBTEXT,selection,reinterpret_cast<LPARAM>(label.data()));label.resize(static_cast<size_t>(length));
-        }
-    }
     // Both normal painting and ODS_COMBOBOXEDIT use full-client coordinates.
     // Native rcItem is a clipping boundary, never a second text alignment box.
     const int dpi=GetDpiForWindow(hwnd);
@@ -5355,6 +5356,7 @@ void draw_combo_face(HWND hwnd,HDC target) {
         graphics.DrawLine(&pen,x,y+2*scale,x+3*scale,y-scale);
     }
     if (saved) RestoreDC(dc, saved);
+    if (saved && stable && frame.buffer) frame.buffer->face.emplace(PaintBuffer::Face{rect, std::move(label)});
 }
 
 #include "combo_surface.h"
@@ -5364,6 +5366,13 @@ LRESULT CALLBACK combo_face_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp, 
     TestPhase profile_phase("combo-messages");
 #endif
     // 原生ComboBox即使选择没变也会同步擦画。重复同步模型时保留选择，直接返回原值。
+    // Reading a fixed combo value or label cannot affect its owned popup. Avoid a
+    // GetProp + input handling round trip for each query from drawing and layout.
+    switch (message) {
+    case CB_GETCURSEL: case CB_GETLBTEXT: case CB_GETLBTEXTLEN: case CB_GETCOUNT:
+    case CB_GETITEMHEIGHT: case CB_GETITEMDATA: case WM_GETFONT:
+        return DefSubclassProc(hwnd, message, wp, lp);
+    }
     if(message==CB_SETCURSEL && static_cast<INT_PTR>(wp)>=0 &&
        DefSubclassProc(hwnd,CB_GETCURSEL,0,0)==static_cast<LRESULT>(wp))return static_cast<LRESULT>(wp);
     const HWND popup=combo_surface::window(hwnd);
@@ -5384,6 +5393,12 @@ LRESULT CALLBACK combo_face_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp, 
         if(popup) {
             if(message==WM_SYSKEYDOWN && (wp==VK_DOWN || wp==VK_UP)){combo_surface::close(popup,false);return 0;}
             if(combo_surface::key(popup,wp))return 0;if(wp!=VK_TAB)return 0;
+        }
+        else if (message == WM_KEYDOWN && wp == VK_ESCAPE) { escape_palette(lp); return 0; }
+        else if (message == WM_KEYDOWN && hwnd == g_state->filter && wp == VK_TAB && !(current_modifiers() & ~MOD_SHIFT)) {
+            if (!(lp & (1L << 30))) cycle_filter();
+            if (GetFocus() == hwnd) SetFocus(g_state->search);
+            return 0;
         }
         else if(wp==VK_F4 || wp==VK_SPACE || wp==VK_DOWN || wp==VK_UP) {combo_surface::open(hwnd);return 0;}
     }
@@ -5414,20 +5429,8 @@ LRESULT CALLBACK combo_face_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp, 
         if (message == WM_PAINT) EndPaint(hwnd, &paint);
         return 0;
     }
-    if (message == WM_SIZE || message == WM_WINDOWPOSCHANGED || message == WM_SETFONT) {
-        RECT box{};
-        if (GetClientRect(hwnd, &box)) {
-            const int width = box.right - box.left, height = box.bottom - box.top;
-            const int radius = MulDiv(5, GetDpiForWindow(hwnd), 96);
-            RECT existing{};
-            if (width > radius * 2 && height > radius * 2 &&
-                !(GetWindowRgnBox(hwnd, &existing) != ERROR &&
-                  existing.right - existing.left == width && existing.bottom - existing.top == height)) {
-                HRGN region = CreateRoundRectRgn(0, 0, width + 1, height + 1, radius * 2, radius * 2);
-                if (region && !SetWindowRgn(hwnd, region, FALSE)) DeleteObject(region);
-            }
-        }
-    }
+    // The closed face already fills its corners and paints the rounded edge.
+    // Only the separate drop-down popup needs a native clipping region.
     const auto result = DefSubclassProc(hwnd, message, wp, lp);
     // Native ComboBox draws directly during these messages, including its own arrow and
     // focus frame, so the custom face must be complete before returning. Opening the list
@@ -5717,6 +5720,10 @@ LRESULT CALLBACK checkbox_face_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM l
 }
 void update_console_fonts(HWND hwnd) {
     g_state->ui_dpi=(std::max)(96u,GetDpiForWindow(hwnd));
+    for (auto& [_, buffer] : g_state->paint_buffers) if (buffer) buffer->face.reset();
+    g_state->result_actions.needs_clear = true;
+    for (auto& chip : g_state->slot_chips) chip.needs_clear = true;
+    g_state->result_badge.needs_clear = true;
     g_state->measured_search_font=nullptr;g_state->measured_search_height=0;
 #ifdef XFX_CONSOLE_TEST
     TestPhase profile_phase("font-update");
@@ -5793,6 +5800,8 @@ bool sync_primary_slot_controls(bool register_tooltips) {
         for(size_t index=0;index<g_state->slot_buttons.size();++index) {
             const HWND button=g_state->slot_buttons[index];
             const auto label=slot_display_label(static_cast<int>(index));
+            if (!register_tooltips && g_state->primary_slot_label_cache[index] == label &&
+                g_state->tooltip_texts.contains(700 + index)) continue;
             if(register_tooltips || g_state->primary_slot_label_cache[index]!=label) {
                 if(!SetWindowTextW(button,label.c_str())) return false;
                 g_state->primary_slot_label_cache[index]=label;
@@ -5801,7 +5810,7 @@ bool sync_primary_slot_controls(bool register_tooltips) {
             if(IsWindow(g_state->tooltip)) {
                 const UINT_PTR id=700+index;
                 const auto tip=L"第一排快捷槽 "+std::to_wstring(index+1)+L"："+label+
-                    L" · 单击执行；右键替换、备注或清空；主页按数字 1-9 执行";
+                    L" · 空槽点击绑定；有内容时单击应用，Shift+单击替换；右键更多";
                 const auto found=g_state->tooltip_texts.find(id);
                 if(register_tooltips) {
                     if(!add_tooltip_for_control(g_state->window,g_state->tooltip,button,id,tip.c_str())) return false;
@@ -5922,8 +5931,8 @@ bool ensure_settings_controls(HWND hwnd) {
         const DWORD combo_style=WS_CHILD|WS_TABSTOP|CBS_DROPDOWNLIST|CBS_OWNERDRAWFIXED|CBS_HASSTRINGS;
         create(&g_state->refresh,L"BUTTON",L"刷新索引",WS_CHILD|BS_OWNERDRAW,kRefreshId);
         create(&g_state->dictionary,L"BUTTON",L"编辑译名",WS_CHILD|BS_OWNERDRAW,kDictionaryId);
-        const auto initial_count=catalog_count_text();
-        create(&g_state->count,L"STATIC",initial_count.c_str(),WS_CHILD|SS_RIGHT,kCountId);
+        // sync_settings_controls fills the count once, before the page is visible.
+        create(&g_state->count,L"STATIC",L"",WS_CHILD|SS_RIGHT,kCountId);
         create(&g_state->hotkey_label,L"STATIC",L"快捷键：",WS_CHILD|SS_CENTERIMAGE,kHotkeyLabelId);
         create(&g_state->hotkey_combo,L"COMBOBOX",L"唤起快捷键",combo_style,kHotkeyComboId);
         for (const auto* label : kHotkeyChoices) {
@@ -5946,7 +5955,7 @@ bool ensure_settings_controls(HWND hwnd) {
         create(&g_state->export_log_button,L"BUTTON",L"导出日志",WS_CHILD|BS_OWNERDRAW,kExportLogId);
         create(&g_state->slot_row_key,L"COMBOBOX",L"快捷栏按键",combo_style,kSlotRowKeyId);
         create(&g_state->result_digit_key,L"COMBOBOX",L"搜索结果按键",combo_style,kResultDigitKeyId);
-        create(&g_state->result_digit_hint,L"STATIC",L"数字固定是 1-9，只改前面按住的键",
+        create(&g_state->result_digit_hint,L"STATIC",L"按结果旁的组合键应用；滚动后按新编号",
             WS_CHILD|SS_CENTERIMAGE|SS_LEFTNOWORDWRAP,kResultDigitHintId);
         create(&g_state->slot_row_caption,L"STATIC",L"第二行快捷栏",WS_CHILD|SS_CENTERIMAGE,kSlotRowCaptionId);
         create(&g_state->result_digit_caption,L"STATIC",L"数字键应用",WS_CHILD|SS_CENTERIMAGE,kResultDigitCaptionId);
@@ -5959,7 +5968,10 @@ bool ensure_settings_controls(HWND hwnd) {
                            g_state->result_digit_key,g_state->hotkey_combo}) {
             SetWindowTheme(combo,L"",L"");
             if (!SetWindowSubclass(combo,combo_face_proc,0xB005,0)) throw std::bad_alloc();
-            SendMessageW(combo,CB_SETITEMHEIGHT,0,MulDiv(26,GetDpiForWindow(hwnd),96));
+            // Fixed-height owner draw already sets this in WM_MEASUREITEM on most versions.
+            const auto row_height = ui_px(26);
+            if (SendMessageW(combo, CB_GETITEMHEIGHT, 0, 0) != row_height)
+                SendMessageW(combo, CB_SETITEMHEIGHT, 0, row_height);
             theme_combo_popup(combo);
             // Set the selection-field height before the first nonzero-width layout,
             // avoiding a second region/position transaction after it becomes visible.
@@ -6022,6 +6034,59 @@ void open_release_page() {
     update_trace("release-page-open ok");
 }
 
+// Only cache the two repeated, text-free shapes. Draw labels, selection and
+// focus live. No cache entries are keyed by user text or by HWND.
+void paint_input_chip(HDC dc, const RECT& bounds, int radius, PaintBuffer& tile) {
+    const int w = bounds.right - bounds.left, h = bounds.bottom - bounds.top;
+    if (w <= 0 || h <= 0) return;
+    const bool different = tile.width != w || tile.height != h;
+    if (w <= 512 && h <= 128 && tile.ensure(dc, w, h)) {
+        if (tile.needs_clear || different) {
+            // Use exact dimensions, not a high-water bitmap with stale corners.
+            const RECT local{0, 0, w, h};
+            FillRect(tile.memory, &local, g_state->input_brush);
+            xfx::paint_round_rect(tile.memory, local, colors().surface, static_cast<float>(radius), std::nullopt);
+            tile.needs_clear = different && (tile.width != w || tile.height != h);
+        }
+        if (BitBlt(dc, bounds.left, bounds.top, w, h, tile.memory, 0, 0, SRCCOPY)) return;
+    }
+    xfx::paint_round_rect(dc, bounds, colors().surface, static_cast<float>(radius), std::nullopt);
+}
+
+// The home LISTBOX and the two rows of buttons share one face and one label policy.
+void paint_slot_cell(const DRAWITEMSTRUCT& draw, int index, bool secondary, bool home) {
+    if (index < 0 || index >= 9 || IsRectEmpty(&draw.rcItem)) return;
+    const auto dc = draw.hDC;
+    const bool picking = !home && g_state->replacement_slot == (secondary ? index : index + 9);
+    const bool selected = picking || (draw.itemState & ODS_SELECTED) != 0;
+    const auto hover = g_state->button_hovers.find(draw.hwndItem);
+    const bool hovered = !home && hover != g_state->button_hovers.end() && hover->second.hovered;
+    const bool drop = !home && g_state->result_drag_target == (secondary ? index : index + 9);
+    if (!home) FillRect(dc, &draw.rcItem, g_state->input_brush);
+    RECT card = draw.rcItem; InflateRect(&card, -2, -2);
+    if (selected || hovered || drop) {
+        xfx::paint_round_rect(dc, card, selected ? colors().selected : hovered ? colors().button : colors().surface,
+            static_cast<float>(ui_px(3)), selected || drop ? std::optional<COLORREF>(colors().accent) : std::nullopt);
+    } else {
+        paint_input_chip(dc, card, ui_px(3), g_state->slot_chips[(card.right - card.left) & 1]);
+    }
+    RECT number = card; number.left += ui_px(3); number.right -= ui_px(3);
+    number.top += ui_px(1); number.bottom = number.top + ui_px(10);
+    const auto& settings = g_state->settings;
+    const auto caption = secondary ? slot_number_text(index, settings.slot_row_modifier) : std::to_wstring(index + 1);
+    const auto name = secondary ? slot_row_cell_label(index) : slot_cell_label(index);
+    const bool empty = (secondary ? settings.row_slots : settings.slots)[index].empty();
+    SetBkMode(dc, TRANSPARENT);
+    const auto old = SelectObject(dc, g_state->slot_number_font ? g_state->slot_number_font : g_state->font);
+    SetTextColor(dc, selected ? colors().selected_text : colors().success);
+    DrawTextW(dc, caption.c_str(), -1, &number, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
+    SelectObject(dc, g_state->font);
+    RECT label = card; label.left += ui_px(3); label.right -= ui_px(3); label.top += ui_px(10);
+    SetTextColor(dc, selected ? colors().selected_text : empty ? colors().muted : colors().text);
+    DrawTextW(dc, name.c_str(), -1, &label, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+    SelectObject(dc, old);
+}
+
 LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) {
 #ifdef XFX_CONSOLE_TEST
     TestPhase profile_phase(message==WM_PAINT?"window-paint":message==WM_SIZE?"window-size":message==WM_DRAWITEM?"owner-draw":message==WM_COMMAND?"window-command":message==WM_CREATE?"window-create":message==WM_DESTROY?"window-destroy":message==WM_CLOSE?"window-close":message==WM_NCDESTROY?"window-ncdestroy":message==WM_NCCREATE?"window-nccreate":message==WM_SETFOCUS?"window-focus":message==WM_NCACTIVATE?"window-ncactivate":message==WM_ACTIVATE?"window-activate":message==WM_WINDOWPOSCHANGED?"window-position":message==WM_SHOWWINDOW?"window-show":"window-other");
@@ -6030,7 +6095,7 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpar
     switch (message) {
     case WM_KEYDOWN:
     case WM_SYSKEYDOWN:
-        if(wparam==VK_ESCAPE && cancel_slot_interaction())return 0;
+        if (message == WM_KEYDOWN && wparam == VK_ESCAPE) { escape_palette(lparam); return 0; }
         if (dispatch_digit_shortcut(wparam,lparam,false,message)) return 0;
         break;
     case WM_SETCURSOR: {
@@ -6059,7 +6124,7 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpar
     case WM_APP + 3:
         // Never tear the palette down while an apply is in flight: the runner hides it on
         // purpose for the host call, so "hidden" does not mean "the user closed it".
-        if (!g_state->applying_item && !IsWindowVisible(hwnd) &&
+        if (!g_state->applying_item && g_pending_applies.empty() && !IsWindowVisible(hwnd) &&
             !g_state->gallery_window && !g_state->modal_depth) {
             if(save_and_restore())DestroyWindow(hwnd);
             else ShowWindow(hwnd,SW_SHOWNOACTIVATE);
@@ -6181,12 +6246,20 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpar
         g_state->initial_frame_painted = false;
         g_state->result_hover_row=-1;g_state->result_hover_action=ResultAction::None;
         g_state->corner_size={};g_state->last_layout_size={};
+        g_state->status_expires = 0; g_state->status_important = false;
         update_console_fonts(hwnd);
-        create_control(hwnd, &g_state->search, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, kSearchId);
+        const auto toolbar = toolbar_layout(hwnd);
+        const double scale = g_state->ui_dpi / 96.0;
+        RECT client{}; GetClientRect(hwnd, &client);
+        const int inner = static_cast<int>(client.right / scale) - 16;
+        const int styles_top = static_cast<int>(client.bottom / scale) - 22 - kLayerStyleRowHeight;
+        g_state->layout_pending = true; // even when WM_CREATE started at the final height
+        create_control(hwnd, &g_state->search, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, kSearchId, toolbar.search_edit);
+        SendMessageW(g_state->search, EM_SETLIMITTEXT, 511, 0); // same bound as GetWindowTextW
         SendMessageW(g_state->search, EM_SETCUEBANNER, TRUE,
                      reinterpret_cast<LPARAM>(kSearchCue));
         create_control(hwnd, &g_state->filter, L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST |
-            CBS_OWNERDRAWFIXED | CBS_HASSTRINGS, kFilterId);
+            CBS_OWNERDRAWFIXED | CBS_HASSTRINGS, kFilterId, toolbar.filter);
         SetWindowTheme(g_state->filter, L"", L"");
         SendMessageW(g_state->filter, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"全部"));
         SendMessageW(g_state->filter, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"效果"));
@@ -6199,15 +6272,16 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpar
         // create a vertical list only to destroy/recreate it during the first populate.
         const bool initial_shortcut_mode=shortcut_list_mode();
         create_control(hwnd, &g_state->results, L"LISTBOX", L"",
-                       WS_CHILD | WS_VISIBLE | LBS_NOTIFY | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS |
-                           (initial_shortcut_mode?LBS_MULTICOLUMN:WS_VSCROLL),
-                       kResultsId);
+                       WS_CHILD | WS_VISIBLE | LBS_NOTIFY | LBS_OWNERDRAWFIXED |
+                       (initial_shortcut_mode ? LBS_MULTICOLUMN | LBS_HASSTRINGS : WS_VSCROLL | LBS_NODATA),
+                       kResultsId, control_bounds(scale, 8, 56, inner, kShortcutHeight));
 #ifdef XFX_CONSOLE_TEST
         create_stages.next("create-slots-toolbar");
 #endif
         for (size_t index = 0; index < xfx::layer_styles.size(); ++index) {
             create_control(hwnd, &g_state->layer_style_buttons[index], L"BUTTON", xfx::layer_styles[index].short_label,
-                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, kLayerStyleFirstId + static_cast<int>(index));
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, kLayerStyleFirstId + static_cast<int>(index),
+                strip_cell(scale, inner, index, styles_top, true));
         }
         // Primary slots already exist as nine homepage LISTBOX columns. Their
         // separate nine BUTTONs are ensured only when a non-home view needs them.
@@ -6215,16 +6289,18 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpar
         // optional because it consumes vertical space the results list wants.
         for (size_t index = 0; index < g_state->slot_row_buttons.size(); ++index) {
             create_control(hwnd, &g_state->slot_row_buttons[index], L"BUTTON", L"",
-                WS_CHILD | WS_TABSTOP | BS_OWNERDRAW, kSlotRowFirstId + static_cast<int>(index));
+                WS_CHILD | (g_state->settings.show_slot_row ? WS_VISIBLE : 0) | WS_TABSTOP | BS_OWNERDRAW,
+                kSlotRowFirstId + static_cast<int>(index), strip_cell(scale, inner, index, styles_top - kSlotRowHeight, false));
         }
         // Settings-only HWNDs are intentionally absent on the homepage. The first
         // settings command pays for the entire ensure + sync + first painted frame.
         create_control(hwnd, &g_state->github_button, L"BUTTON", L"GitHub",
-                       WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, kGitHubId);
-        create_control(hwnd, &g_state->capture, L"BUTTON", L"合成快照", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, kCaptureId);
-        create_control(hwnd, &g_state->preferences, L"BUTTON", L"设置", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, kPreferencesId);
+                       WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, kGitHubId, toolbar.buttons[0]);
+        create_control(hwnd, &g_state->capture, L"BUTTON", L"合成快照", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, kCaptureId, toolbar.buttons[1]);
+        create_control(hwnd, &g_state->preferences, L"BUTTON", L"设置", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, kPreferencesId, toolbar.buttons[2]);
         SetWindowSubclass(g_state->filter, combo_face_proc, 0xB005, 0);
-        SendMessageW(g_state->filter, CB_SETITEMHEIGHT, 0, MulDiv(26, GetDpiForWindow(hwnd), 96));
+        if (SendMessageW(g_state->filter, CB_GETITEMHEIGHT, 0, 0) != ui_px(26))
+            SendMessageW(g_state->filter, CB_SETITEMHEIGHT, 0, ui_px(26));
         theme_combo_popup(g_state->filter);
 #ifdef XFX_CONSOLE_TEST
         create_stages.next("create-footer-tooltips");
@@ -6299,14 +6375,14 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpar
             add_tooltip_for_control(hwnd, g_state->tooltip, tools[index], 100 + index, tips[index]);
         for (size_t index = 0; index < g_state->slot_row_buttons.size(); ++index) {
             wchar_t tip[256] = {};
-            swprintf_s(tip, L"第二行快捷栏 %zu：把搜索结果拖到这里，或右键绑定；单击执行",
+            swprintf_s(tip, L"第二行快捷栏 %zu：拖入结果或点空槽绑定；单击应用，Shift+单击替换",
                 index + 1);
             if (g_state->tooltip)
                 add_tooltip_for_control(hwnd, g_state->tooltip, g_state->slot_row_buttons[index],
                     600 + index, tip);
         }
         if (g_state->tooltip) {
-            g_state->result_tooltip = L"左键应用；拖动到第二行快捷栏可绑定；右键打开更多操作";
+            g_state->result_tooltip = L"左键应用；拖到任一快捷槽绑定；右键打开更多操作";
             add_tooltip_for_control(hwnd, g_state->tooltip, g_state->results, kResultTooltipId,
                 g_state->result_tooltip.c_str());
         }
@@ -6315,7 +6391,6 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpar
 #endif
         if (g_state->catalog_initialized) {
             update_catalog_view();
-            set_status(L"就绪");
         } else {
             refresh_catalog();
         }
@@ -6362,6 +6437,9 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpar
     case WM_DISPLAYCHANGE:
         // Compatible surfaces cannot be carried over a display-format change.
         g_state->paint_buffers.clear();g_state->idle_paint_buffers.clear();g_state->idle_paint_pixels=0;
+        g_state->result_actions.reset();
+        for (auto& chip : g_state->slot_chips) chip.reset();
+        g_state->result_badge.reset();
         RedrawWindow(hwnd,nullptr,nullptr,RDW_INVALIDATE|RDW_ALLCHILDREN|RDW_NOERASE);
         return 0;
     case WM_DPICHANGED: {
@@ -6398,7 +6476,14 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpar
         // row height under a request this window does not own by id; claiming it without
         // filling a height returned 0 and collapsed the whole list to a 2px white sliver.
         if (measure->CtlType == ODT_COMBOBOX) {
-            measure->itemHeight = MulDiv(26, GetDpiForWindow(hwnd), 96);
+            const auto dpi = GetDpiForWindow(hwnd);
+            // The closed selection field and popup use different heights. Seed the
+            // closed field near its final size; fit_combo_face_height corrects any
+            // theme-specific frame delta against the actual HWND.
+            if (measure->itemID == static_cast<UINT>(-1)) {
+                const auto height = measure->CtlID == kFilterId ? 36 : 28;
+                measure->itemHeight = (std::max)(1, MulDiv(height, dpi, 96) - 6);
+            } else measure->itemHeight = MulDiv(26, dpi, 96);
             return TRUE;
         }
         return FALSE;
@@ -6408,7 +6493,10 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpar
         const bool slot_face=local.CtlType==ODT_BUTTON &&
             ((local.CtlID>=kSlotFirstId && local.CtlID<kSlotFirstId+9) ||
              (local.CtlID>=kSlotRowFirstId && local.CtlID<kSlotRowFirstId+9));
-        BufferedSurface slot_frame(slot_face?local.hDC:nullptr,slot_face?local.rcItem:RECT{},slot_face?local.hwndItem:nullptr);
+        // Each cell fills its entire frame. Share one scratch surface keyed to the
+        // stable second-row HWND (even when hidden); nested paints use the busy guard.
+        BufferedSurface slot_frame(slot_face ? local.hDC : nullptr, local.rcItem,
+                                   slot_face ? g_state->slot_row_buttons.front() : nullptr);
         if(slot_face)local.hDC=slot_frame.dc();
         auto* draw=&local;
         struct RestoreDrawDc {HDC dc;int saved;~RestoreDrawDc(){if(saved)RestoreDC(dc,saved);}} restore{draw->hDC,SaveDC(draw->hDC)};
@@ -6426,8 +6514,7 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpar
             // console. A flat FillRect left hard square corners in the open list.
             RECT item_card = draw->rcItem;
             InflateRect(&item_card, -ui_px(1), -ui_px(1));
-            HBRUSH frame_brush = CreateSolidBrush(colors().input);
-            FillRect(draw->hDC, &draw->rcItem, frame_brush); DeleteObject(frame_brush);
+            FillRect(draw->hDC, &draw->rcItem, g_state->input_brush);
             xfx::paint_round_rect(draw->hDC, item_card,
                 selected ? colors().selected : colors().input,
                 static_cast<float>(ui_px(4)),
@@ -6442,38 +6529,17 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpar
             return TRUE;
         }
         if (draw->CtlID == kResultsId && draw->itemID != static_cast<UINT>(-1)) {
+            if (!RectVisible(draw->hDC, &draw->rcItem)) return TRUE;
 #ifdef XFX_CONSOLE_TEST
             ++g_test_result_draw_count;
 #endif
             const bool selected = (draw->itemState & ODS_SELECTED) != 0;
-            HBRUSH brush = CreateSolidBrush(colors().input);
-            FillRect(draw->hDC, &draw->rcItem, brush);
-            DeleteObject(brush);
-            const LRESULT data = SendMessageW(draw->hwndItem, LB_GETITEMDATA, draw->itemID, 0);
-            const auto* item = reinterpret_cast<const xfx::CatalogItem*>(data);
+            FillRect(draw->hDC, &draw->rcItem, g_state->input_brush);
+            if (draw->hwndItem != g_state->results || draw->itemID >= g_state->displayed_results.size()) return TRUE;
+            const auto* item = g_state->displayed_results[draw->itemID];
             SetBkMode(draw->hDC, TRANSPARENT);
-            if (shortcut_list_mode()) {
-                // The shortcut strip always has nine rows, but itemID is a UINT from the
-                // host and is not guaranteed to stay inside it.
-                const int slot = static_cast<int>(draw->itemID);
-                if (slot < 0 || slot >= 9) return TRUE;
-                RECT card = draw->rcItem; InflateRect(&card, -2, -2);
-                xfx::paint_round_rect(draw->hDC,card,selected?colors().selected:colors().surface,
-                    static_cast<float>(ui_px(3)), selected ? std::optional<COLORREF>(colors().accent) : std::nullopt);
-                const auto px=[hwnd](int v){return MulDiv(v,GetDpiForWindow(hwnd),96);};
-                RECT number = card; number.left += px(3); number.top += px(1); number.bottom = number.top + px(10);
-                const auto previous_font = SelectObject(draw->hDC,
-                    g_state->slot_number_font ? g_state->slot_number_font : g_state->font);
-                SetTextColor(draw->hDC, selected ? colors().selected_text : colors().success);
-                // The caption is the key that fires the cell: bare 1..9, matching the
-                // second strip's "Ctrl+1" style.
-                DrawTextW(draw->hDC, std::to_wstring(slot + 1).c_str(), -1, &number,
-                    DT_LEFT | DT_SINGLELINE);
-                SelectObject(draw->hDC, previous_font);
-                RECT label = card; label.left += px(3); label.right -= px(3); label.top += px(10);
-                auto name = slot_cell_label(slot);
-                SetTextColor(draw->hDC,selected?colors().selected_text:g_state->settings.slots[static_cast<size_t>(slot)].empty()?colors().quiet:colors().text);
-                DrawTextW(draw->hDC, name.c_str(), -1, &label, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+            if (!g_state->displayed_home.empty()) {
+                paint_slot_cell(*draw, static_cast<int>(draw->itemID), false, true);
                 return TRUE;
             }
 
@@ -6492,95 +6558,46 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpar
             icon_rect.bottom = icon_rect.top + px(18);
             const bool empty = item && item->item_type == L"empty";
             const bool preset = item && item->item_type == L"preset";
-            HBRUSH icon_brush = CreateSolidBrush(empty ? colors().muted :
-                (preset ? colors().preset_badge : colors().effect_badge));
-            FillRect(draw->hDC, &icon_rect, icon_brush);
-            DeleteObject(icon_brush);
+            SetDCBrushColor(draw->hDC, empty ? colors().muted : (preset ? colors().preset_badge : colors().effect_badge));
+            FillRect(draw->hDC, &icon_rect, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
             SetTextColor(draw->hDC, colors().selected_text);
             DrawTextW(draw->hDC, empty ? L"" : (preset ? L"P" : L"E"), -1, &icon_rect,
                       DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
             SetTextColor(draw->hDC, selected ? colors().selected_text : colors().text);
             RECT primary = draw->rcItem;
-            const bool shortcut_mode = shortcut_list_mode();
-            primary.left += shortcut_mode ? px(28) : px(34);
-            primary.right -= shortcut_mode ? px(8) : ui_px(kResultActionWidth) * 3 + 4;
-            std::wstring primary_text = L"未命名项目";
-            if (item) {
-                primary_text = item_display_label(*item);
-                // Favorite state is drawn as a vector in the action cell below.
-            }
-            // Show the number key that applies this row. Only rows 1-9 are reachable,
-            // and only while the digit shortcut is on, so the label never promises a
-            // key that would do nothing.
-            // Number relative to the first visible row so the badge always matches the
-            // digit that will apply it, even after the list has been scrolled.
-            const int first_visible = static_cast<int>(
-                SendMessageW(g_state->results, LB_GETTOPINDEX, 0, 0));
-            const int visible_row = static_cast<int>(draw->itemID) -
-                (first_visible == LB_ERR ? 0 : first_visible);
-            const int digit_badge = (g_state->settings.result_digit_shortcut && !shortcut_mode &&
-                visible_row >= 0 && visible_row < 9) ? visible_row + 1 : 0;
-            if (digit_badge > 0) {
-                RECT key_box = draw->rcItem;
-                key_box.left += px(34);
-                key_box.right = key_box.left + px(13);
-                key_box.top += px(4);
-                key_box.bottom -= px(4);
-                xfx::paint_round_rect(draw->hDC, key_box,
-                    selected ? colors().selected_text : colors().surface,
-                    static_cast<float>(ui_px(2)), std::nullopt);
-                const auto previous = SelectObject(draw->hDC,
-                    g_state->slot_number_font ? g_state->slot_number_font : g_state->font);
-                SetTextColor(draw->hDC, selected ? colors().selected : colors().quiet);
-                // Show the whole chord, not just the digit: the modifier is user-configurable
-                // and a bare "3" promised a key that does nothing when a prefix is set.
-                const auto chord = [&]() {
-                    const auto& modifier = g_state->settings.result_digit_modifier;
-                    std::wstring text = modifier.empty() ? std::wstring()
-                        : modifier + L"+";
-                    text += std::to_wstring(digit_badge);
-                    return text;
-                }();
-                // A single character fits the 13px cap; a chord needs its measured width.
-                if (chord.size() > 1) {
-                    const auto font = g_state->slot_number_font ? g_state->slot_number_font
-                                                                : g_state->font;
-                    const auto previous_font = SelectObject(draw->hDC, font);
+            primary.left += px(34);
+            primary.right -= ui_px(kResultActionWidth) * 3 + px(4);
+            const auto& modifier = g_state->settings.result_digit_modifier;
+            if (g_state->settings.result_digit_shortcut && !modifier.empty() && g_state->replacement_slot < 0 &&
+                !shortcut_groups_conflict(g_state->settings)) {
+                const auto offset = static_cast<LRESULT>(draw->itemID) - SendMessageW(draw->hwndItem, LB_GETTOPINDEX, 0, 0);
+                RECT client{}; GetClientRect(draw->hwndItem, &client);
+                if (offset >= 0 && offset < 9 && draw->rcItem.bottom <= client.bottom) {
+                    const auto chord = modifier + L"+" + std::to_wstring(offset + 1);
+                    const auto previous = SelectObject(draw->hDC, g_state->slot_number_font ? g_state->slot_number_font : g_state->font);
                     SIZE extent{};
-                    if (GetTextExtentPoint32W(draw->hDC, chord.c_str(),
-                            static_cast<int>(chord.size()), &extent)) {
-                        key_box.right = key_box.left + extent.cx + px(4);
-                    }
-                    SelectObject(draw->hDC, previous_font);
+                    GetTextExtentPoint32W(draw->hDC, chord.c_str(), static_cast<int>(chord.size()), &extent);
+                    RECT badge{primary.left, primary.top + px(4), primary.left + extent.cx + px(8), primary.bottom - px(4)};
+                    if (selected) xfx::paint_round_rect(draw->hDC, badge, colors().selected_text,
+                        static_cast<float>(px(2)), std::nullopt);
+                    else paint_input_chip(draw->hDC, badge, px(2), g_state->result_badge);
+                    SetTextColor(draw->hDC, selected ? colors().selected : colors().text);
+                    DrawTextW(draw->hDC, chord.c_str(), -1, &badge, DT_SINGLELINE | DT_CENTER | DT_VCENTER);
+                    SelectObject(draw->hDC, previous);
+                    SetTextColor(draw->hDC, selected ? colors().selected_text : colors().text);
+                    primary.left = badge.right + px(6);
                 }
-                DrawTextW(draw->hDC, chord.c_str(), -1, &key_box,
-                    DT_SINGLELINE | DT_CENTER | DT_VCENTER);
-                SelectObject(draw->hDC, previous);
-                SetTextColor(draw->hDC, selected ? colors().selected_text : colors().text);
-                primary.left += px(15);
             }
-            const int slot = draw->itemID < g_state->visible_slot_numbers.size()
-                ? g_state->visible_slot_numbers[draw->itemID] : -1;
-            if (slot >= 0 && slot < 9) {
-                const auto& label = g_state->settings.slot_labels[static_cast<size_t>(slot)];
-                if (!label.empty()) primary_text = label;
-                RECT number = draw->rcItem;
-                if (shortcut_mode) {
-                    number.left += px(4);
-                    number.right = number.left + px(20);
-                    primary.left = number.right + px(4);
-                } else {
-                    number.left = number.right - ui_px(kResultActionWidth) * 3 - 30;
-                    number.right = draw->rcItem.right - ui_px(kResultActionWidth) * 3 - 4;
-                }
-                DrawTextW(draw->hDC, std::to_wstring(slot + 1).c_str(), -1, &number,
-                    DT_SINGLELINE | DT_CENTER | DT_VCENTER);
-            }
+            const auto primary_text = item_display_label(*item);
             DrawTextW(draw->hDC, primary_text.c_str(), -1, &primary,
-                      DT_SINGLELINE | DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
-            const auto draw_action = [&](int index, ResultAction action) {
-                RECT action_rect = draw->rcItem;
+                      DT_SINGLELINE | DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+            const bool tracked = !g_state->settings.pinned.empty() || !g_state->settings.favorites.empty();
+            const auto key = tracked ? item_key(*item) : std::wstring{};
+            const bool pinned = tracked && contains_key(g_state->settings.pinned, key);
+            const bool favorite = tracked && contains_key(g_state->settings.favorites, key);
+            const auto draw_action = [&](HDC dc, RECT row, int index, ResultAction action) {
+                RECT action_rect = row;
                 action_rect.left = action_rect.right - ui_px(kResultActionWidth) * (3 - index);
                 action_rect.right = action_rect.left + ui_px(kResultActionWidth);
                 action_rect.top += px(3);
@@ -6592,16 +6609,14 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpar
                     // cells belong to the same card language as everything else.
                     RECT chip = action_rect;
                     InflateRect(&chip, -px(1), -px(1));
-                    xfx::paint_round_rect(draw->hDC, chip,
+                    xfx::paint_round_rect(dc, chip,
                         selected ? colors().selected : colors().button_pressed,
                         static_cast<float>(px(4)), std::nullopt);
                 }
                 const COLORREF icon_color = selected ? colors().selected_text : colors().muted;
-                const bool active_state = item && ((action == ResultAction::Pin &&
-                        contains_key(g_state->settings.pinned, item_key(*item))) ||
-                    (action == ResultAction::Favorite &&
-                        contains_key(g_state->settings.favorites, item_key(*item))));
-                Gdiplus::Graphics graphics(draw->hDC);graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+                const bool active_state = (action == ResultAction::Pin && pinned) ||
+                                          (action == ResultAction::Favorite && favorite);
+                Gdiplus::Graphics graphics(dc); graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
                 graphics.TranslateTransform((action_rect.left+action_rect.right)*.5f,(action_rect.top+action_rect.bottom)*.5f);
                 const float scale=ui_px(100)/100.0f;graphics.ScaleTransform(scale,scale);
                 Gdiplus::Pen pen(vector_color(active_state && !selected ? colors().accent:icon_color),1.7f);
@@ -6610,12 +6625,14 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpar
                 if(action==ResultAction::Pin) {
                     // Pin: a round head on a needle. Filled once the row is pinned, so the
                     // cell states what it is, not only what it would do.
+                    if (active_state) graphics.FillEllipse(&solid, -4.6f, -8.0f, 9.2f, 9.2f);
                     graphics.DrawEllipse(&pen,-4.6f,-8.0f,9.2f,9.2f);
                     graphics.DrawLine(&pen,0.0f,1.2f,0.0f,8.4f);
                     graphics.DrawLine(&pen,-3.2f,8.4f,3.2f,8.4f);
                 } else if(action==ResultAction::Favorite) {
                     Gdiplus::PointF points[10];
                     for(int n=0;n<10;++n){const float angle=-1.5707963f+n*3.14159265f/5,r=(n%2)?3.5f:8.25f;points[n]={std::cos(angle)*r,std::sin(angle)*r};}
+                    if (active_state) graphics.FillPolygon(&solid, points, 10);
                     graphics.DrawPolygon(&pen,points,10);
                 } else {
                     // Add-to-slot: a circled plus, matching the round pin head.
@@ -6624,102 +6641,39 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpar
                     graphics.DrawLine(&pen,0.0f,-3.6f,0.0f,3.6f);
                 }
             };
-            if (!shortcut_mode) {
-                draw_action(0, ResultAction::Pin);
-                draw_action(1, ResultAction::Favorite);
-                draw_action(2, ResultAction::Shortcut);
+            const auto draw_actions = [&](HDC dc, RECT row) {
+                draw_action(dc, row, 0, ResultAction::Pin);
+                draw_action(dc, row, 1, ResultAction::Favorite);
+                draw_action(dc, row, 2, ResultAction::Shortcut);
+            };
+            auto& icons = g_state->result_actions;
+            const int w = px(kResultActionWidth) * 3, h = draw->rcItem.bottom - draw->rcItem.top;
+            const bool plain = !selected && !pinned && !favorite &&
+                g_state->result_hover_row != static_cast<int>(draw->itemID);
+            bool copied = false;
+            if (plain && h == px(kResultHeight) && icons.ensure(draw->hDC, w, h)) {
+                if (icons.needs_clear) {
+                    const RECT area{0, 0, w, h};
+                    FillRect(icons.memory, &area, g_state->input_brush);
+                    draw_actions(icons.memory, area);
+                    icons.needs_clear = false;
+                }
+                copied = BitBlt(draw->hDC, draw->rcItem.right - w, draw->rcItem.top, w, h, icons.memory, 0, 0, SRCCOPY);
             }
-            HPEN divider = CreatePen(PS_SOLID, 1, selected ? colors().selected : colors().divider);
-            const HGDIOBJ previous_pen = SelectObject(draw->hDC, divider);
-            MoveToEx(draw->hDC, draw->rcItem.left, draw->rcItem.bottom - 1, nullptr);
-            LineTo(draw->hDC, draw->rcItem.right, draw->rcItem.bottom - 1);
-            SelectObject(draw->hDC, previous_pen);
-            DeleteObject(divider);
-            return TRUE;
-        }
-        if (draw->CtlType == ODT_BUTTON &&
-            draw->CtlID >= kSlotFirstId && draw->CtlID < kSlotFirstId + 9) {
-            // First strip (bare 1..9 on the home page). Same construction as the second so the two
-            // rows read as one family; only the shortcut caption differs.
-            const size_t index = static_cast<size_t>(draw->CtlID - kSlotFirstId);
-            const auto name = slot_cell_label(static_cast<int>(index));
-            const int width = draw->rcItem.right - draw->rcItem.left;
-            const int height = draw->rcItem.bottom - draw->rcItem.top;
-            if (width <= 0 || height <= 0) return TRUE;
-            const auto hovered_entry = g_state->button_hovers.find(g_state->slot_buttons[index]);
-            const bool hovered = hovered_entry != g_state->button_hovers.end() &&
-                hovered_entry->second.hovered;
-            const bool selected = (draw->itemState & ODS_SELECTED) != 0;
-            SetDCBrushColor(draw->hDC, colors().input);
-            FillRect(draw->hDC, &draw->rcItem, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
-            RECT card = draw->rcItem; InflateRect(&card, -2, -2);
-            xfx::paint_round_rect(draw->hDC, card,
-                selected ? colors().selected : hovered ? colors().button : colors().surface,
-                static_cast<float>(ui_px(3)),
-                (selected || g_state->result_drag_target == static_cast<int>(index) + 9)
-                    ? std::optional<COLORREF>(colors().accent) : std::nullopt);
-            const auto px = [hwnd](int value) { return MulDiv(value, GetDpiForWindow(hwnd), 96); };
-            RECT number = card; number.left += px(3); number.right -= px(3);
-            number.top += px(1); number.bottom = number.top + px(10);
-            const auto previous_font = SelectObject(draw->hDC,
-                g_state->slot_number_font ? g_state->slot_number_font : g_state->font);
-            SetBkMode(draw->hDC, TRANSPARENT);
-            SetTextColor(draw->hDC, selected ? colors().selected_text : colors().success);
-            DrawTextW(draw->hDC, std::to_wstring(index + 1).c_str(), -1, &number,
-                DT_LEFT | DT_SINGLELINE);
-            SelectObject(draw->hDC, previous_font);
-            RECT label = card; label.left += px(3); label.right -= px(3); label.top += px(10);
-            SetTextColor(draw->hDC, selected ? colors().selected_text :
-                g_state->settings.slots[index].empty() ? colors().quiet : colors().text);
-            DrawTextW(draw->hDC, name.c_str(), -1, &label,
-                DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-            return TRUE;
-        }
-        if (draw->CtlType == ODT_BUTTON &&
-            draw->CtlID >= kSlotRowFirstId && draw->CtlID < kSlotRowFirstId + 9) {
-            // Same construction as the first strip (the results list in shortcut mode):
-            // identical inset, radius, number font and position, label inset and
-            // ellipsis. Only the number caption differs - it carries the bound shortcut.
-            const size_t index = static_cast<size_t>(draw->CtlID - kSlotRowFirstId);
-            // Same label rules as the first strip: an unbound cell reads 空, never blank.
-            const auto name=slot_row_cell_label(static_cast<int>(index));
-            const int width = draw->rcItem.right - draw->rcItem.left;
-            const int height = draw->rcItem.bottom - draw->rcItem.top;
-            if (width <= 0 || height <= 0) return TRUE;
-            const auto hovered_entry = g_state->button_hovers.find(g_state->slot_row_buttons[index]);
-            const bool hovered = hovered_entry != g_state->button_hovers.end() &&
-                hovered_entry->second.hovered;
-            const bool selected = (draw->itemState & ODS_SELECTED) != 0;
-            // Highlight the cell under a dragged result so the drop target is obvious.
-            const bool drop_target = g_state->result_drag_target == static_cast<int>(index);
-            // The first strip is a list item, so it already fills its cell with the input
-            // colour before drawing the card. Do the same here or the 2px padding keeps
-            // stale pixels and the rows read differently.
-            SetDCBrushColor(draw->hDC, colors().input);
-            FillRect(draw->hDC, &draw->rcItem, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
-            RECT card = draw->rcItem; InflateRect(&card, -2, -2);
-            xfx::paint_round_rect(draw->hDC, card,
-                selected ? colors().selected : hovered ? colors().button : colors().surface,
-                static_cast<float>(ui_px(3)),
-                (selected || drop_target) ? std::optional<COLORREF>(colors().accent) : std::nullopt);
-            const auto px = [hwnd](int value) { return MulDiv(value, GetDpiForWindow(hwnd), 96); };
-            RECT number = card; number.left += px(3); number.right -= px(3);
-            number.top += px(1); number.bottom = number.top + px(10);
-            const auto previous_font = SelectObject(draw->hDC,
-                g_state->slot_number_font ? g_state->slot_number_font : g_state->font);
-            SetBkMode(draw->hDC, TRANSPARENT);
-            SetTextColor(draw->hDC, selected ? colors().selected_text : colors().success);
-            DrawTextW(draw->hDC, slot_number_text(static_cast<int>(index),
-                g_state->settings.slot_row_modifier).c_str(), -1, &number, DT_LEFT | DT_SINGLELINE);
-            SelectObject(draw->hDC, previous_font);
-            RECT label = card; label.left += px(3); label.right -= px(3); label.top += px(10);
-            SetTextColor(draw->hDC, selected ? colors().selected_text
-                : g_state->settings.row_slots[index].empty() ? colors().quiet : colors().text);
-            DrawTextW(draw->hDC, name.c_str(), -1, &label,
-                DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+            if (!copied) draw_actions(draw->hDC, draw->rcItem);
+            RECT divider = draw->rcItem; divider.top = divider.bottom - 1;
+            SetDCBrushColor(draw->hDC, selected ? colors().selected : colors().divider);
+            FillRect(draw->hDC, &divider, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
             return TRUE;
         }
         if (draw->CtlType == ODT_BUTTON) {
+            const auto id = draw->CtlID;
+            const bool primary = id >= kSlotFirstId && id < kSlotFirstId + 9;
+            const bool secondary = id >= kSlotRowFirstId && id < kSlotRowFirstId + 9;
+            if (primary || secondary) {
+                paint_slot_cell(*draw, static_cast<int>(id) - (primary ? kSlotFirstId : kSlotRowFirstId), secondary, false);
+                return TRUE;
+            }
             const auto paint_button = [](const DRAWITEMSTRUCT& item) {
                 const bool icon = item.CtlID == kCaptureId || item.CtlID == kGitHubId ||
                     item.CtlID == kPreferencesId;
@@ -6730,12 +6684,27 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpar
             const int width = draw->rcItem.right - draw->rcItem.left;
             const int height = draw->rcItem.bottom - draw->rcItem.top;
             if (width <= 0 || height <= 0) return TRUE;
+            // Never reuse hover, pressed, focus, disabled or animated pixels.
+            const auto hover = g_state->button_hovers.find(draw->hwndItem);
+            const bool stable = !(draw->itemState & (ODS_SELECTED | ODS_FOCUS | ODS_DISABLED)) &&
+                id != kPreferencesId && hover != g_state->button_hovers.end() &&
+                !hover->second.hovered && hover->second.progress == 0 && hover->second.ripples.empty();
+            wchar_t text[256]{};
+            if (stable) {
+                GetWindowTextW(draw->hwndItem, text, 256);
+                if (replay_face(draw->hwndItem, draw->hDC, draw->rcItem, text)) return TRUE;
+            }
             BufferedSurface surface(draw->hDC,draw->rcItem,draw->hwndItem);
             DRAWITEMSTRUCT frame=*draw;frame.hDC=surface.dc();paint_button(frame);
+            if (stable && surface.buffer) surface.buffer->face.emplace(PaintBuffer::Face{draw->rcItem, text});
             return TRUE;
         }
         break;
     }
+    case kReturnFilterFocus:
+        if (!g_state->modal_depth && !g_state->applying_item && IsWindowVisible(g_state->search) &&
+            GetFocus() == g_state->filter && !combo_surface::window(g_state->filter)) SetFocus(g_state->search);
+        return 0;
     case WM_APP + 5:
         execute_layer_style(static_cast<size_t>(wparam));
         return 0;
@@ -6898,11 +6867,7 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpar
                 return 0;
             }
             if(g_state->result_drag_armed || g_state->result_click_pending)finish_result_drag(false);
-            if(g_state->replacement_slot>=0) {
-                g_state->replacement_slot=-1;g_state->results_dirty=true;
-                SendMessageW(g_state->search,EM_SETCUEBANNER,FALSE,
-                    reinterpret_cast<LPARAM>(kSearchCue));
-            }
+            if (g_state->replacement_slot >= 0) cancel_slot_replacement();
             g_state->settings_visible=!g_state->settings_visible;
             // State changes without a geometry delta still require this selected face.
             InvalidateRect(g_state->preferences,nullptr,FALSE);
@@ -6917,19 +6882,36 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpar
             g_state->expand_to=g_state->settings_extent;
             g_state->settings_animation_active=false;KillTimer(hwnd,kSettingsAnimationTimerId);
             update_slot_undo_control();
-            if(!g_state->settings_visible && g_state->results_dirty)populate_results(false,false);
+            if (g_state->settings_visible) {
+                set_status(L"设置即时保存 · Esc 返回搜索 · 直接输入可继续搜索");
+            } else if (g_state->results_dirty) {
+                populate_results(false, true);
+            } else {
+                wchar_t query[512]{}; GetWindowTextW(g_state->search, query, 512);
+                describe_results(query, filter_name(), shortcut_list_mode());
+            }
             adjust_console_height(true);
+            if (!g_state->settings_visible) protect_result_selection();
+            redraw.finish();
+            if (!g_state->modal_depth && GetFocus() == g_state->preferences) SetFocus(g_state->search);
             return 0;
         }
-        if(LOWORD(wparam)==kSearchId && HIWORD(wparam)==EN_CHANGE) {
-            // 一处负责计算、列表提交和最终可见高度；不会按总匹配数反复布局。
-            // Typing must answer immediately: the status line reports how many rows
-            // matched (or why nothing did). Passing update_status=false left every
-            // keystroke silent, which reads as "the plugin is frozen".
-            populate_results(true,true);return 0;
+        if (LOWORD(wparam) == kFilterId && HIWORD(wparam) == CBN_SELENDOK) {
+            // Let CBN_CLOSEUP finish first. Moving focus synchronously inserts a native
+            // CBN_SELENDCANCEL between our commit and close on Windows.
+            if (GetFocus() == g_state->filter) PostMessageW(hwnd, kReturnFilterFocus, 0, 0);
+            return 0;
         }
-        if (LOWORD(wparam) == kFilterId && HIWORD(wparam) == CBN_SELCHANGE) {
-            populate_results();
+        if ((LOWORD(wparam) == kSearchId && HIWORD(wparam) == EN_CHANGE) ||
+            (LOWORD(wparam) == kFilterId && HIWORD(wparam) == CBN_SELCHANGE)) {
+            ++g_state->query_revision;
+            // The search bar stays visible in Settings. Never let it target hidden stale rows.
+            if (g_state->settings_visible) {
+                g_state->results_dirty = true;
+                reveal_search_page();
+            } else {
+                populate_results(true, true, false, LOWORD(wparam) == kSearchId);
+            }
             return 0;
         }
         // CBN_DROPDOWN arrives after the list has been made visible, which is why the
@@ -6960,7 +6942,7 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpar
             LOWORD(wparam) < kSlotFirstId + 9 && HIWORD(wparam) == BN_CLICKED) {
             const int index = LOWORD(wparam) - kSlotFirstId;
             const bool occupied = !g_state->settings.slots[static_cast<size_t>(index)].empty();
-            if (!occupied) begin_slot_replacement(index+9);
+            if (!occupied || current_modifiers() == MOD_SHIFT) begin_slot_replacement(index+9);
             else {
                 const auto reply = execute_slot(index);
                 if (!reply.pending) set_status(utf8_to_wide(reply.message.c_str()), reply.succeeded);
@@ -6972,7 +6954,7 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpar
             const int index = LOWORD(wparam) - kSlotRowFirstId;
             const bool occupied = !g_state->settings.row_slots[static_cast<size_t>(index)].empty();
             // Empty slots start an explicit picker, never bind a hidden stale selection.
-            if (!occupied) begin_slot_replacement(index);
+            if (!occupied || current_modifiers() == MOD_SHIFT) begin_slot_replacement(index);
             else {
                 const auto reply = execute_row_slot(index);
                 if (!reply.pending) set_status(utf8_to_wide(reply.message.c_str()), reply.succeeded);
@@ -7076,7 +7058,10 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpar
         return 0;
     }
     case WM_DESTROY:
+        ++g_state->query_revision;
         g_state->replacement_slot=-1;g_state->slot_undo={};g_state->undo_slot_button=nullptr;
+        g_state->pre_picker_query.clear();
+        g_state->pre_picker_key.clear();
         KillTimer(hwnd,kUndoSlotTimer);
         KillTimer(hwnd,0xB003); KillTimer(hwnd,kSettingsAnimationTimerId);
         KillTimer(hwnd, kDragTimerId);
@@ -7095,7 +7080,9 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpar
         g_state->result_click_row = -1;
         g_state->result_click_action = ResultAction::None;
         clear_result_data();
-        g_state->displayed_results.clear();g_state->visible_slot_numbers.clear();
+        g_state->result_pages = {}; // do not retain queries across palette sessions
+        g_state->result_actions.reset();
+        g_state->result_badge.reset();
         g_state->results_dirty=true;g_state->results_paint_pending=false;
         g_state->geometry_paint_pending=false;g_state->layout_pending=false;
         g_state->redraw_transaction=false;
@@ -7213,6 +7200,7 @@ void show_console(bool visible = true) {
         stages.next("open-show");
 #endif
         const auto ime_generation=g_state->ime_ensure_generation;
+        protect_result_selection();
         ShowWindow(g_state->window, SW_SHOWNORMAL);
         // The palette is created topmost and ShowWindow just made it visible.
         // Do not issue a second native show/z-order transaction for the same state.
@@ -7280,7 +7268,8 @@ void show_console(bool visible = true) {
     RECT work_area = {};
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &work_area, 0);
     const int window_width = 520;
-    const int window_height = 126;
+    const int window_height = 56 + kShortcutHeight + kLayerStyleRowHeight + 22 +
+                              (g_state->settings.show_slot_row ? kSlotRowHeight : 0);
     POINT cursor{}; GetCursorPos(&cursor);
     MONITORINFO monitor{sizeof(monitor)};
     if (GetMonitorInfoW(MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST), &monitor)) work_area = monitor.rcWork;
@@ -7305,6 +7294,10 @@ void show_console(bool visible = true) {
         show_message_box(nullptr, L"无法创建插件窗口。", L"效果控制台", MB_OK | MB_ICONERROR);
         return;
     }
+    // A transient keyboard palette does not need a compositor fade on show/close.
+    // This affects only this HWND. An unsupported compositor keeps its default.
+    const BOOL instant = TRUE;
+    DwmSetWindowAttribute(g_state->window, DWMWA_TRANSITIONS_FORCEDISABLED, &instant, sizeof(instant));
     // The window is still hidden. Its DPI is now known for the destination
     // monitor; size it in logical units before the first visible frame.
 #ifdef XFX_CONSOLE_TEST
@@ -7313,10 +7306,8 @@ void show_console(bool visible = true) {
     const int actual_dpi=GetDpiForWindow(g_state->window);
     const int scaled_width=MulDiv(520,actual_dpi,96);
     const int scaled_x=(std::max)(work_area.left,(std::min)(cursor.x-MulDiv(30,actual_dpi,96),work_area.right-scaled_width));
-    const int scaled_y=(std::max)(work_area.top,(std::min)(cursor.y-MulDiv(20,actual_dpi,96),work_area.bottom-MulDiv(126,actual_dpi,96)));
-    // WM_CREATE already sized from the published results. Never shrink it back to
-    // the 126px bootstrap height and immediately expand it again on every reopen.
     RECT created{};GetWindowRect(g_state->window,&created);
+    const int scaled_y=(std::max)(work_area.top,(std::min)(cursor.y-MulDiv(20,actual_dpi,96),work_area.bottom-(created.bottom-created.top)));
     if(created.left!=scaled_x || created.top!=scaled_y || created.right-created.left!=scaled_width)
         SetWindowPos(g_state->window,nullptr,scaled_x,scaled_y,scaled_width,created.bottom-created.top,SWP_NOACTIVATE|SWP_NOZORDER);
     adjust_console_height();
@@ -7366,7 +7357,7 @@ void show_console(bool visible = true) {
 }
 
 void toggle_console() {
-    if (!g_state) return;
+    if (!g_state || g_state->applying_item || g_state->modal_depth) return;
     if (g_state->window && IsWindow(g_state->window) && IsWindowVisible(g_state->window)) {
         PostMessageW(g_state->window, WM_CLOSE, 0, 0);
         return;
@@ -7378,13 +7369,7 @@ LRESULT CALLBACK hotkey_window_proc(HWND hwnd, UINT message, WPARAM wparam, LPAR
     return guarded_callback([&]() -> LRESULT {
     if (message == WM_APP + 1 || (message == WM_HOTKEY && wparam == kHotkeyId)) {
         if (!g_state || g_state->modal_depth) return 0;
-        DWORD foreground_process = 0;
-#ifdef XFX_CONSOLE_TEST
-        if (g_test_hotkey_foreground_process) foreground_process = *g_test_hotkey_foreground_process;
-        else
-#endif
-        GetWindowThreadProcessId(GetForegroundWindow(), &foreground_process);
-        if (foreground_process == GetCurrentProcessId()) toggle_console();
+        if (foreground_process_id() == GetCurrentProcessId()) toggle_console();
         return 0;
     }
     return DefWindowProcW(hwnd, message, wparam, lparam);
@@ -7393,9 +7378,10 @@ LRESULT CALLBACK hotkey_window_proc(HWND hwnd, UINT message, WPARAM wparam, LPAR
 
 
 xfx::BridgeCompletion bridge_script_result(const xfx::ScriptReply& reply, const std::wstring& success) {
-    std::string message = reply.succeeded ? wide_to_utf8(success) : wide_to_utf8(utf8_to_wide(reply.message.c_str()));
+    const bool success_all = reply.succeeded && !reply.partial;
+    auto message = success_all ? wide_to_utf8(success) : reply.message;
     if (reply.partial) message = wide_to_utf8(L"部分完成（" + std::to_wstring(reply.count) + L" 个图层）：") + message;
-    return {reply.succeeded, reply.count, reply.partial ? "partial" : "host_error", message};
+    return {success_all, reply.count, reply.partial ? "partial" : "host_error", std::move(message)};
 }
 
 struct SnapshotJob { xfx::BridgeRequest request; fs::path target; };
@@ -7591,7 +7577,7 @@ xfx::BridgeCompletion dispatch_bridge_request(const xfx::BridgeRequest& request)
     show_console(false);
     if (!g_state->window) return {false, 0, "window_error", wide_to_utf8(L"无法创建插件窗口")};
     if (request.command == Command::Export) return export_current_frame();
-    if (request.command == Command::Shortcut) return bridge_script_result(execute_slot(request.slot), L"快捷项已应用");
+    if (request.command == Command::Shortcut) return {false, 0, "shortcut_context", "快捷项必须通过 AE 空闲回调排队执行"};
     if (request.command == Command::About) {
         ModalGuard modal;
         const auto about = L"效果控制台 " + utf8_to_wide(kProductVersion) +
@@ -7615,7 +7601,10 @@ A_Err bridge_idle_hook(AEGP_GlobalRefcon, AEGP_IdleRefcon, A_long* max_sleep) {
                 if(!target || !g_state)return;
                 const bool pending=!g_pending_applies.empty() || g_pending_snapshot || xfx::script_bridge().has_pending_requests();
                 if(!pending && !update_operation_in_progress())return;
-                const A_long budget=pending?(handoff!=g_apply_handoff_generation?1:6):30; // SDK ticks: 1/60s
+                // Request 1/60 s between consecutive ready probes and handoff.
+                // Keep the slower cadence when blocked, and do not poll when idle.
+                const bool ready = !g_pending_applies.empty() && (g_apply_clear_streak > 0 || handoff != g_apply_handoff_generation);
+                const A_long budget = pending ? (ready ? 1 : 6) : 30;
                 if(*target>budget)*target=budget;
             }
         } idle_budget{max_sleep};
@@ -7636,6 +7625,7 @@ A_Err bridge_idle_hook(AEGP_GlobalRefcon, AEGP_IdleRefcon, A_long* max_sleep) {
             if(max_sleep && *max_sleep>1)*max_sleep=1;
             return A_Err_NONE; // return presentation ownership to AE before processing any other host request
         }
+        if (g_state->applying_item) return A_Err_NONE; // a deferred apply owns the hidden window
         tick_updates();
         if(max_sleep && (!g_pending_applies.empty() || g_pending_snapshot) && *max_sleep>6)*max_sleep=6;
         if (g_pending_snapshot) {
@@ -7666,6 +7656,13 @@ A_Err bridge_idle_hook(AEGP_GlobalRefcon, AEGP_IdleRefcon, A_long* max_sleep) {
                     return A_Err_NONE; // Never render in the dialog callback.
                 }
                 complete_snapshot_request(*request, prepared);
+            } else if (request->command == xfx::BridgeCommand::Shortcut) {
+                // A queued slot is not a successful layer edit. Keep ScriptUI
+                // pending across handoff/retry; complete only on a final result.
+                show_console(false);
+                const auto reply = g_state->window ? execute_slot(request->slot, request->id)
+                    : xfx::ScriptReply{false, false, 0, "无法创建插件窗口"};
+                if (!reply.pending) xfx::script_bridge().complete(request->id, bridge_script_result(reply, L"快捷项已应用"));
             } else {
                 auto result = dispatch_bridge_request(*request);
                 xfx::script_bridge().complete(request->id, std::move(result));
@@ -7707,6 +7704,8 @@ A_Err update_menu_hook(AEGP_GlobalRefcon, AEGP_UpdateMenuRefcon, AEGP_WindowType
 A_Err death_hook(AEGP_GlobalRefcon, AEGP_DeathRefcon refcon) {
     try { xfx::script_bridge().set_available(false); } catch (...) {}
     g_pending_snapshot.reset(); g_native_snapshot_requests.clear();
+    g_pending_applies.clear();
+    g_apply_clear_streak = 0; g_pending_apply_since = 0; g_first_idle_tick = 0;
 #ifndef XFX_CONSOLE_TEST
     // AE is shutting down and has already released this plugin. Start the silent
     // installer now so the user never has to click anything.

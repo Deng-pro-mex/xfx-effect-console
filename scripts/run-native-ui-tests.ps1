@@ -1,5 +1,6 @@
-﻿param([string]$Check = '', [switch]$AllowRunningAE)
+﻿param([string]$Check = '', [switch]$AllowRunningAE, [switch]$Background)
 $ErrorActionPreference = 'Stop'
+if ($Background -and !$Check) { throw 'Background mode requires an explicit named fixture.' }
 $ae = @(Get-Process | Where-Object { $_.ProcessName -match '(?i)afterfx|after.?effects' })
 if($ae.Count -and -not $AllowRunningAE){throw 'After Effects must be exited before native UI tests; no process was terminated.'}
 if($AllowRunningAE) {
@@ -20,7 +21,8 @@ try {
     cmd.exe /c $compile
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     New-Item -ItemType Directory -Force -Path (Join-Path $root 'artifacts') | Out-Null
-    if ($Check) { & .\tests.exe (Join-Path $root 'artifacts\ui-preview.png') $Check }
+    if ($Background) { & .\tests.exe '--background' $Check }
+    elseif ($Check) { & .\tests.exe (Join-Path $root 'artifacts\ui-preview.png') $Check }
     else { & .\tests.exe (Join-Path $root 'artifacts\ui-preview.png') }
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 } finally { Pop-Location }

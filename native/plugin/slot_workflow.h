@@ -39,13 +39,14 @@ bool commit_slot_edit(int target, const std::wstring& key, const std::wstring& l
     try{persist_settings(updated);}
     catch(const std::exception& error){update_trace(std::string("slot-save: ")+error.what(),true);set_status(L"快捷槽保存失败，原绑定和备注已保留");return false;}
     g_state->settings=std::move(updated);g_state->slot_undo=std::move(undo);
-    populate_results(false,false);repaint_slot_row_cells();update_slot_undo_control();
+    if (g_state->replacement_slot < 0) populate_results(false, false);
+    repaint_slot_row_cells(); update_slot_undo_control();
     set_status(message+L" · 可撤销",true);return true;
 }
 bool bind_slot_key(int target, const std::wstring& key) {
     if(!g_state || target<0 || target>=18 || key.empty())return false;
-    const auto found=std::find_if(g_state->catalog.begin(),g_state->catalog.end(),[&](const auto& item){return item_key(item)==key && item.item_type!=L"empty";});
-    if(found==g_state->catalog.end()){set_status(L"该项目已失效，请重新搜索或刷新效果库");return false;}
+    const auto* item = catalog_item_by_key(key);
+    if (!item || item->item_type == L"empty") { set_status(L"该项目已失效，请重新搜索或刷新效果库"); return false; }
     const auto label=slot_key_at(g_state->settings,target)==key ? slot_label_at(g_state->settings,target):L"";
     return commit_slot_edit(target,key,label,L"已绑定到"+slot_target_name(target));
 }
@@ -63,27 +64,93 @@ void undo_slot_edit() {
     g_state->settings=std::move(updated);g_state->slot_undo={};
     populate_results(false,false);repaint_slot_row_cells();update_slot_undo_control();set_status(L"已撤销快捷槽修改",true);
 }
-void cancel_slot_replacement() {
-    if(!g_state || g_state->replacement_slot<0)return;
-    g_state->replacement_slot=-1;
-    SendMessageW(g_state->search,EM_SETCUEBANNER,FALSE,reinterpret_cast<LPARAM>(L"输入中文、拼音、英文或 matchName"));
-    populate_results();set_status(L"已取消替换，原快捷槽未改变",true);
+// Swap filter before setting text: EN_CHANGE publishes the pair exactly once.
+void set_picker_view(LRESULT filter, const std::wstring& text) {
+    SendMessageW(g_state->filter, CB_SETCURSEL, filter, 0);
+    const auto edit = g_state->search;
+    if (text.empty() && !GetWindowTextLengthW(edit)) populate_results();
+    else SetWindowTextW(edit, text.c_str());
+    SetFocus(edit);
+    SendMessageW(edit, EM_SETSEL, text.size(), text.size());
 }
+
+void finish_slot_replacement(bool saved) {
+    if (!g_state || g_state->replacement_slot < 0) return;
+    const int target = g_state->replacement_slot;
+    g_state->replacement_slot = -1;
+    invalidate_drop_target(target);
+    SendMessageW(g_state->search, EM_SETCUEBANNER, FALSE, reinterpret_cast<LPARAM>(kSearchCue));
+    set_picker_view(g_state->pre_picker_filter, g_state->pre_picker_query);
+    update_result_tooltip(ResultAction::None, -1, true);
+    g_state->pre_picker_query.clear();
+    const auto list = g_state->results;
+    const auto n = SendMessageW(list, LB_GETCOUNT, 0, 0);
+    if (n > 0) {
+        auto row = std::clamp(g_state->pre_picker_selection, LRESULT{0}, n - 1);
+        const auto& items = g_state->displayed_results;
+        const auto& key = g_state->pre_picker_key;
+        // A pin/favorite edit in the picker may have changed the old row number.
+        if (!key.empty() && !shortcut_list_mode() && item_key(*items[row]) != key) {
+            const auto found = std::find_if(items.begin(), items.end(),
+                [&](const auto* item) { return item_key(*item) == key; });
+            if (found != items.end()) row = found - items.begin();
+        }
+        const auto top = g_state->pre_picker_top + row - g_state->pre_picker_selection;
+        SendMessageW(list, LB_SETCURSEL, row, 0);
+        SendMessageW(list, LB_SETTOPINDEX, std::clamp(top, LRESULT{0}, n - 1), 0);
+    }
+    g_state->pre_picker_key.clear();
+    if (!saved) set_status(L"已取消，快捷槽未改变", true);
+    else set_status(L"已绑定到" + slot_target_name(target) +
+                    (g_state->slot_undo.target == target ? L" · 可撤销" : L""), true);
+}
+void cancel_slot_replacement() { finish_slot_replacement(false); }
 bool cancel_slot_interaction() {
     if(!g_state)return false;
-    if(g_state->result_drag_armed){finish_result_drag(false);set_status(L"已取消拖动",true);return true;}
+    if (g_state->result_drag_armed || g_state->result_click_pending) {
+        finish_result_drag(false);
+        set_status(L"已取消，未执行操作", true);
+        return true;
+    }
     if(g_state->replacement_slot>=0){cancel_slot_replacement();return true;}
     return false;
 }
 void begin_slot_replacement(int target) {
     if(!g_state || target<0 || target>=18 || g_state->settings_visible || g_state->applying_item)return;
     if(target<9 && !g_state->settings.show_slot_row){set_status(L"请先显示第二排快捷槽");return;}
-    finish_result_drag(false);g_state->replacement_slot=target;
-    SendMessageW(g_state->filter,CB_SETCURSEL,0,0);
-    SetWindowTextW(g_state->search,L"");
-    const auto hint=L"替换"+slot_target_name(target)+L"：搜索并点击结果，Esc取消";
-    SendMessageW(g_state->search,EM_SETCUEBANNER,FALSE,reinterpret_cast<LPARAM>(hint.c_str()));
-    populate_results();SetFocus(g_state->search);set_status(hint);
+    finish_result_drag(false);
+    const auto list = g_state->results;
+    const auto row = SendMessageW(list, LB_GETCURSEL, 0, 0);
+    const bool has_result = !g_state->results_dirty && !shortcut_list_mode() && IsWindowVisible(list) &&
+        row >= 0 && static_cast<size_t>(row) < g_state->displayed_results.size();
+    if (g_state->replacement_slot < 0) {
+        wchar_t previous[512]{}; GetWindowTextW(g_state->search, previous, 512);
+        g_state->pre_picker_query = previous;
+        g_state->pre_picker_filter = SendMessageW(g_state->filter, CB_GETCURSEL, 0, 0);
+        g_state->pre_picker_selection = row;
+        g_state->pre_picker_key = has_result ? item_key(*g_state->displayed_results[row]) : L"";
+        g_state->pre_picker_top = SendMessageW(g_state->results, LB_GETTOPINDEX, 0, 0);
+    }
+    invalidate_drop_target(g_state->replacement_slot);
+    g_state->replacement_slot = target;
+    invalidate_drop_target(target);
+    const auto hint = L"为" + slot_target_name(target) + L"搜索效果或预设";
+    SendMessageW(g_state->search, EM_SETCUEBANNER, FALSE, reinterpret_cast<LPARAM>(hint.c_str()));
+    RECT bounds{}, client{};
+    if (has_result && GetClientRect(list, &client) &&
+        SendMessageW(list, LB_GETITEMRECT, row, reinterpret_cast<LPARAM>(&bounds)) != LB_ERR &&
+        bounds.top >= 0 && bounds.bottom <= client.bottom) {
+        // Explicit confirmation, without losing the current result or making the
+        // user repeat the search. Typing replaces the query instead of appending.
+        SetFocus(g_state->search);
+        SendMessageW(g_state->search, EM_SETSEL, 0, -1);
+        protect_result_selection();
+        InvalidateRect(list, nullptr, FALSE); // hide application shortcuts while binding
+        set_status(L"直接输入可换搜索词");
+    } else {
+        set_picker_view(0, L"");
+    }
+    update_result_tooltip(ResultAction::None, -1, true);
 }
 void edit_slot_note(int target) {
     if(!g_state || target<0 || target>=18 || slot_key_at(g_state->settings,target).empty())return;
