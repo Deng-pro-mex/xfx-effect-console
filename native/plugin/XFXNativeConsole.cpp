@@ -64,12 +64,14 @@
 #include "../src/extendscript_bridge.h"
 #include "../src/ui_theme.h"
 #include "../src/ui_shapes.h"
+#include "../src/ui_text.h"
 #include "../src/ui_loading.h"
 #include "../src/themed_menu.h"
 #include "../src/gallery_model.h"
 #include "../src/thumbnail_list.h"
 #include "../src/thumbnail_cache.h"
 #include "../src/update_client.h"
+#include "console_icons.h"
 #include <shellapi.h>
 
 namespace {
@@ -88,25 +90,21 @@ constexpr int kRefreshId = 1005;
 constexpr int kImeModeId = 1008;
 // Nine optional favourites buttons in their own strip.
 constexpr int kSlotRowFirstId = 1060;
-// The FIRST strip (Ctrl+1..9). It is a permanent row above the second strip, so both rows
+// The FIRST strip (1..9). It is a permanent row above the second strip, so both rows
 // are on screen at once with a search running - the report was that row 1 disappears as
 // soon as results exist.
 constexpr int kSlotFirstId = 1080;
-constexpr int kSlotRowToggleId = 1070;
 constexpr int kSlotRowKeyId = 1071;
-constexpr int kSlotRowHintId = 1072;
+constexpr int kGeneralTabId = 1072;
 constexpr int kResultDigitKeyId = 1073;
-constexpr int kResultDigitHintId = 1074;
+constexpr int kManageTabId = 1074;
 constexpr int kSlotRowCaptionId = 1075;
 constexpr int kResultDigitCaptionId = 1076;
 constexpr int kLibraryCaptionId = 1079;
 constexpr int kImeCaptionId = 1077;
 constexpr int kThemeCaptionId = 1078;
-// Results-view digit shortcut switch (applies the Nth visible search result).
-constexpr int kResultDigitId = 1041;
-constexpr int kDiagnosticLogId = 1043;
 constexpr int kExportLogId = 1044;
-// Read-only version label pinned to the bottom-right corner of the console.
+// Read-only version label pinned to the bottom-right corner of Settings.
 constexpr int kVersionLabelId = 1042;
 constexpr int kStatusId = 1009;
 constexpr int kCountId = 1010;
@@ -119,6 +117,10 @@ constexpr int kHotkeyLabelId = 1013;
 // button and the dropdown rendered as a blank panel.
 constexpr int kHotkeyComboId = 1090;
 constexpr int kUndoSlotId = 1091;
+constexpr int kOutsideId = 1092;
+constexpr int kOutsideCaptionId = 1093;
+constexpr int kBackupCaptionId = 1094;
+constexpr int kSupportCaptionId = 1095;
 constexpr UINT_PTR kUndoSlotTimer = 0xB019;
 constexpr int kFavoriteId = 1014;
 constexpr int kImportId = 1016;
@@ -147,17 +149,13 @@ constexpr int kCaptureLocationLabelId = 1036;
 constexpr int kFullResolutionId = 1037;
 constexpr int kThumbnailCacheClearId = 1038;
 constexpr int kUpdateId = 1039;
-constexpr char kProductVersion[] = "1.5.77";
+constexpr char kProductVersion[] = "1.5.85";
 constexpr int kLayerStyleFirstId = 1100;
 constexpr int kLayerStyleRowHeight = 36;
+constexpr int kFooterHeight = 22;
 constexpr int kSlotRowHeight = 44;
-// Height of each of the two bound-slot rows (first strip + second strip).
-constexpr int kSlotStripRowHeight = 44;
-// Room for the results digit-shortcut row added above the update entry.
-constexpr int kSettingsHeight = 320;
 constexpr int kResultHeight = 28;
 constexpr int kResultActionWidth = 24;
-constexpr int kShortcutColumnWidth = 55;
 constexpr int kShortcutHeight = 40;
 constexpr int kToolbarCenterY = 28;
 constexpr int kToolbarButtonSize = 36;
@@ -168,8 +166,8 @@ constexpr UINT_PTR kDragTimerId = 0xD001;
 // the search box empties or fills, and a timer on it would silently disappear mid-drag.
 constexpr UINT_PTR kResultDragTimerId = 0xD002;
 constexpr UINT kDragHoldMs = 280;
-// Plain-language cue; matchName search still works and is named in the tooltip only.
-constexpr const wchar_t* kSearchCue = L"搜索效果或预设：中文、拼音、首字母或英文";
+// Keep search syntax in the tooltip, not in every empty search box.
+constexpr const wchar_t* kSearchCue = L"搜索效果或预设";
 constexpr int kDragEdge = 14;
 constexpr UINT_PTR kResultTooltipId = 0x7F01;
 
@@ -724,32 +722,33 @@ struct PluginState {
     std::array<HWND, 9> layer_style_buttons{};
     std::array<HWND, 9> slot_row_buttons{};
     std::array<HWND, 9> slot_buttons{};
-    bool primary_slots_initialized=false; // only non-home views need these separate native buttons
+    bool primary_slots_initialized=false; // lazy drop targets, not search controls
     std::array<std::wstring,9> primary_slot_label_cache{}; // publish only for actual live HWNDs
     HWND slot_row_caption = nullptr;
     HWND library_caption = nullptr;
     HWND ime_caption = nullptr;
     HWND theme_caption = nullptr;
+    HWND outside_caption = nullptr;
+    HWND outside_combo = nullptr;
+    HWND backup_caption = nullptr;
+    HWND support_caption = nullptr;
     HWND result_digit_caption = nullptr;
-    HWND slot_row_checkbox = nullptr;
     HWND slot_row_key = nullptr;
-    HWND slot_row_hint = nullptr;
+    HWND general_tab = nullptr;
     HWND result_digit_key = nullptr;
-    HWND result_digit_hint = nullptr;
+    HWND manage_tab = nullptr;
     // Row count of the last populate, so the search handler can tell a real change in the
     // result height from a keystroke that keeps the same number of rows.
     int last_result_rows = -1;
+    bool mixed_results = false; // Single-type lists put the type in the count, not on every row.
     HWND results = nullptr;
     HWND refresh = nullptr;
     HWND hotkey_combo = nullptr;
     HWND ime_mode_combo = nullptr;
-    HWND result_digit_checkbox = nullptr;
-    HWND diagnostic_checkbox = nullptr;
     HWND export_log_button = nullptr;
     HWND version_label = nullptr;
     HWND status = nullptr;
     HWND update_button = nullptr;
-    bool update_available = false;
     HWND count = nullptr;
     HWND title = nullptr;
     HWND subtitle = nullptr;
@@ -762,8 +761,9 @@ struct PluginState {
     HWND capture_location_label = nullptr;
     HWND thumbnail_cache_clear = nullptr;
     HFONT font = nullptr;
-    HFONT slot_number_font = nullptr;
-    HFONT status_font = nullptr;
+    HFONT caption_font = nullptr;
+    HFONT shortcut_font = nullptr;
+    std::optional<xfx::PanelText> text;
     HBRUSH background_brush = nullptr;
     HBRUSH input_brush = nullptr;
     HBRUSH search_brush = nullptr;
@@ -815,19 +815,28 @@ struct PluginState {
     double gallery_drag_offset_x = 0, gallery_drag_offset_y = 0;
     HWND tooltip = nullptr;
     std::wstring result_tooltip;
+    std::wstring status_tooltip;
     std::map<UINT_PTR, std::wstring> tooltip_texts;
     std::map<HWND, ButtonHoverState> button_hovers;
-    std::wstring shortcut_label_signature;
+    struct HomeNavigation {
+        enum class Tab { Up, Pending, Recent } tab = Tab::Up;
+        int cursor = 0, saved_cursor = 0, pressed = -1;
+        bool navigated = false, saved_navigation = false;
+        bool text_entry = false, saved_text_entry = false;
+        ULONGLONG started = 0;
+        std::array<std::wstring, 18> recent{};
+    } home;
     ResultAction result_hover_action = ResultAction::None;
     int result_hover_row = -1;
     std::optional<POINT> stationary_pointer; // screen coordinates at keyboard/layout change
     HWND preview_window = nullptr;
     wchar_t suppressed_search_character = 0;
+    WPARAM held_digit = 0; // A digit may open the binding picker before its key-up.
     int consumed_digit_scan = -1; // only swallow WM_CHAR for a keydown actually consumed
     std::vector<fs::path> captures;
     bool settings_visible = false;
+    bool management = false;
     bool settings_initialized = false; // per main HWND; never a hidden-window cache
-    bool settings_animation_active = false;
     bool redraw_transaction = false;
     bool ime_session_active = false;
     unsigned long long ime_ensure_generation=0;
@@ -841,6 +850,7 @@ struct PluginState {
     // result_click_pending so a drag never turns into an apply.
     bool result_drag_armed = false;
     bool result_drag_active = false;
+    bool drop_tray_visible = false;
     POINT result_drag_origin{};
     int replacement_slot = -1; // same encoding as drag targets: second 0..8, first 9..17
     std::wstring pre_picker_query, pre_picker_key;
@@ -854,8 +864,7 @@ struct PluginState {
     HWND drag_ghost = nullptr;
     UINT drag_ghost_dpi = 0;
     POINT drag_ghost_position{};
-    PaintBuffer result_actions; // common, unselected icons; no host DC retained
-    PaintBuffer slot_chips[2], result_badge;
+    PaintBuffer slot_face; // Background only. All live marks are drawn separately.
     int result_drag_row = -1;
     int result_drag_target = -1; // 0..8 second strip; 9..17 primary slots
     std::wstring result_drag_key; // immutable identity captured on press, never row-index identity
@@ -879,8 +888,6 @@ struct PluginState {
     xfx::ThemeColors palette = xfx::resolve_theme(xfx::ThemeMode::Follow);
     ULONGLONG last_theme_check = 0;
     ULONGLONG status_expires = 0;
-    ULONGLONG expand_started = 0;
-    int expand_from = 0, expand_to = 0, settings_extent = 0;
 
     PluginState() : engine(std::make_shared<const xfx::SearchEngine>(std::vector<xfx::CatalogItem>{})) {}
 };
@@ -915,11 +922,21 @@ bool reduced_motion() {
     return SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &enabled, 0) && !enabled;
 }
 
+// Ask Windows to match the native list scrollbar. Do not retheme AE or replace
+// the system scrollbar, especially when high contrast is enabled.
+void theme_result_scrollbar(HWND list) {
+    if (!list || (GetWindowLongPtrW(list, GWL_STYLE) & LBS_MULTICOLUMN)) return;
+    HIGHCONTRASTW hc{sizeof(hc)};
+    const bool dark = !effective_light_theme() && SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(hc), &hc, 0) &&
+                      !(hc.dwFlags & HCF_HIGHCONTRASTON);
+    SetWindowTheme(list, dark ? L"DarkMode_Explorer" : nullptr, nullptr);
+}
+
 void repaint_theme_windows() {
     for (auto& [_, buffer] : g_state->paint_buffers) if (buffer) buffer->face.reset();
-    g_state->result_actions.needs_clear = true;
-    for (auto& chip : g_state->slot_chips) chip.needs_clear = true;
-    g_state->result_badge.needs_clear = true;
+    g_state->slot_face.needs_clear = true;
+    if (g_state->window && GetParent(g_state->results) == g_state->window)
+        theme_result_scrollbar(g_state->results);
     xfx::script_bridge().set_theme(colors());
     for (HWND window : {g_state->window, g_state->gallery_window, g_state->preview_window}) {
         if (IsWindow(window)) RedrawWindow(window, nullptr, nullptr,
@@ -970,10 +987,9 @@ void refresh_host_theme(bool force = false) {
 }
 LRESULT theme_control_color(UINT message,HDC dc,HWND control=nullptr) {
     const bool search=control==g_state->search;
-    // Notes next to a control are secondary text; the same dim colour the status line
-    // uses keeps the page readable without every row shouting at once.
+    // Only secondary metadata is muted.
     const bool quiet=(control==g_state->status && !g_state->status_important) ||
-        control==g_state->slot_row_hint || control==g_state->result_digit_hint;
+        control==g_state->version_label || control==g_state->count;
     SetTextColor(dc,quiet?colors().muted:colors().text);
     const bool background=message==WM_CTLCOLORSTATIC || message==WM_CTLCOLORBTN;
     SetBkColor(dc,background?colors().background:search?colors().search:colors().input);
@@ -982,7 +998,6 @@ LRESULT theme_control_color(UINT message,HDC dc,HWND control=nullptr) {
 
 constexpr UINT_PTR kButtonHoverSubclassId = 0xB001;
 constexpr UINT_PTR kButtonHoverTimerId = 0xB002;
-constexpr UINT_PTR kSettingsAnimationTimerId = 0xB004;
 constexpr double kButtonHoverDurationMs = 160.0;
 
 ULONGLONG button_hover_time() {
@@ -1016,9 +1031,8 @@ void show_slot_menu(int slot, POINT point);
 void assign_row_slot_dragged(int slot, int row, std::wstring key = {});
 // Opens the result context menu (bind to shortcut slot / second strip, aliases, pin).
 void show_result_menu(HWND hwnd, LPARAM location);
-bool try_digit_shortcut(WPARAM key, LPARAM flags, bool in_search, UINT message = WM_KEYDOWN);
-bool dispatch_digit_shortcut(WPARAM key, LPARAM flags, bool in_search, UINT message = WM_KEYDOWN);
-bool try_result_digit_shortcut(WPARAM key, LPARAM flags, bool in_search, UINT message = WM_KEYDOWN);
+bool dispatch_digit_shortcut(WPARAM key, LPARAM flags, UINT message = WM_KEYDOWN);
+bool handle_slot_button(HWND hwnd, UINT message, WPARAM key, LPARAM flags);
 bool bind_slot_key(int target, const std::wstring& key);
 void begin_slot_replacement(int target);
 void cancel_slot_replacement();
@@ -1030,16 +1044,27 @@ void update_slot_undo_control();
 void layout_controls(HWND hwnd);
 bool ensure_primary_slot_controls(HWND hwnd);
 bool sync_primary_slot_controls(bool register_tooltips=false);
+void set_drop_tray(bool visible);
+bool drag_button_is_held();
+bool shortcut_list_mode();
 
+bool settings_tab(HWND source, LPARAM flags);
+bool settings_header_key(HWND source, UINT message, WPARAM key, LPARAM flags);
 LRESULT CALLBACK button_hover_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam,
     UINT_PTR subclass, DWORD_PTR) {
+    if (g_state && handle_slot_button(hwnd, message, wparam, lparam)) return 0;
+    if ((message == WM_KEYDOWN || message == WM_CHAR) && settings_header_key(hwnd, message, wparam, lparam)) return 0;
+    if (message == WM_KEYDOWN && wparam == VK_TAB && settings_tab(hwnd, lparam)) return 0;
+    if (g_state && g_state->settings_visible && message == WM_KEYDOWN && wparam == VK_RETURN) {
+        if (!(lparam & (1L << 30)) && IsWindowEnabled(hwnd)) SendMessageW(hwnd, BM_CLICK, 0, 0);
+        return 0;
+    }
     if (g_state && message == WM_KEYDOWN && wparam == VK_ESCAPE) { escape_palette(lparam); return 0; }
     if (g_state && (message == WM_KEYDOWN || message == WM_SYSKEYDOWN) &&
-        dispatch_digit_shortcut(wparam,lparam,false,message)) return 0;
-    // Right-click on a second-strip button opens its own menu: bind the selected search
-    // result, run the bound item, or clear the slot. The old one-click bind gave no way
-    // back and failed silently when nothing was selected.
+        dispatch_digit_shortcut(wparam,lparam,message)) return 0;
+    // A stale context message must not open a menu on a hidden cell or a passive drop target.
     if (g_state && message == WM_CONTEXTMENU) {
+        if (!IsWindowVisible(hwnd) || g_state->drop_tray_visible) return 0;
         for (int index = 0; index < 9; ++index) {
             if (g_state->slot_buttons[static_cast<size_t>(index)] == hwnd) {
                 RECT cell{}; GetWindowRect(hwnd,&cell);
@@ -1229,11 +1254,13 @@ void paint_button_surface(const DRAWITEMSTRUCT& draw, bool primary = false) {
     const auto& c = colors();
     const bool disabled = (draw.itemState & ODS_DISABLED) != 0;
     const bool selected = primary || (draw.CtlID == kPreferencesId && g_state->settings_visible);
-    COLORREF base = selected ? c.selected : c.button;
+    const bool style = draw.CtlID >= kLayerStyleFirstId &&
+        draw.CtlID < kLayerStyleFirstId + xfx::layer_styles.size();
+    COLORREF base = selected ? c.selected : style ? c.surface : c.button;
     if (!disabled) base = draw.itemState & ODS_SELECTED ? c.button_pressed : button_background_color(draw.hwndItem, base);
     Gdiplus::RectF rect(static_cast<float>(draw.rcItem.left) + .5f, static_cast<float>(draw.rcItem.top) + .5f,
         static_cast<float>(draw.rcItem.right - draw.rcItem.left) - 1, static_cast<float>(draw.rcItem.bottom - draw.rcItem.top) - 1);
-    const float radius=4.0f*g_state->ui_dpi/96.0f;
+    const auto radius = static_cast<float>(ui_px(xfx::kUiCellRadius));
     Gdiplus::GraphicsPath clip;
     xfx::rounded_path(clip, rect, radius);
     Gdiplus::SolidBrush brush(vector_color(base)); graphics.FillPath(&brush, &clip);
@@ -1250,34 +1277,80 @@ void paint_button_surface(const DRAWITEMSTRUCT& draw, bool primary = false) {
         }
         graphics.ResetClip();
     }
+    if (style && !(draw.itemState & ODS_FOCUS)) return; // the same flat face as the slot above
     Gdiplus::Pen border(vector_color((draw.itemState & ODS_FOCUS) ? c.accent : c.divider), (draw.itemState & ODS_FOCUS) ? 2.0f : 1.0f);
     graphics.DrawPath(&border, &clip);
 }
 
-// "Ctrl+1" style caption for the number badge: the prefix is whatever the user bound.
-std::wstring slot_number_text(int index, const std::wstring& modifier) {
-    std::wstring text;
-    if (modifier == L"Ctrl") text = L"Ctrl+";
-    else if (modifier == L"Alt") text = L"Alt+";
-    else if (modifier == L"Shift") text = L"Shift+";
-    else if (modifier == L"Ctrl+Alt") text = L"Ctrl+Alt+";
-    text += std::to_wstring(index + 1);
-    return text;
+using xfx::TextRole;
+
+// The edit control still handles its own composing text, selection and caret.
+// All single-line labels share one rasterizer and the same GDI failure path.
+void panel_label(HDC dc, const wchar_t* text, RECT bounds, COLORREF ink,
+                 UINT align = DT_LEFT, TextRole role = TextRole::Body) {
+    if (g_state->text && g_state->text->draw(dc, text, bounds, ink, role, align)) return;
+    const auto font = role == TextRole::Body ? g_state->font :
+                      role == TextRole::Shortcut ? g_state->shortcut_font : g_state->caption_font;
+    const auto previous = SelectObject(dc, font);
+    const auto mode = SetBkMode(dc, TRANSPARENT);
+    const auto old_ink = SetTextColor(dc, ink);
+    DrawTextW(dc, text, -1, &bounds, align | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+    SetTextColor(dc, old_ink); SetBkMode(dc, mode);
+    SelectObject(dc, previous);
+}
+
+int panel_label_width(HDC dc, const wchar_t* text) {
+    if (g_state->text) {
+        const int width = g_state->text->width(text);
+        if (width) return width;
+    }
+    SIZE size{};
+    const auto previous = SelectObject(dc, g_state->font);
+    GetTextExtentPoint32W(dc, text, lstrlenW(text), &size);
+    SelectObject(dc, previous);
+    return size.cx;
+}
+
+void paint_panel_caption(const DRAWITEMSTRUCT& draw) {
+    wchar_t label[512]{}; GetWindowTextW(draw.hwndItem, label, static_cast<int>(std::size(label)));
+    const bool right = draw.CtlID == kCountId || draw.CtlID == kVersionLabelId;
+    const bool caption = right || (draw.CtlID == kStatusId && !g_state->status_important);
+    FillRect(draw.hDC, &draw.rcItem, g_state->background_brush);
+    panel_label(draw.hDC, label, draw.rcItem, caption ? colors().muted : colors().text,
+                right ? DT_RIGHT : DT_LEFT, caption ? TextRole::Caption : TextRole::Body);
 }
 
 void paint_text_button(const DRAWITEMSTRUCT& draw) {
     const int saved = SaveDC(draw.hDC);
     if (!saved) return;
-    if (g_state->font) SelectObject(draw.hDC, g_state->font);
+    const bool style = draw.CtlID >= kLayerStyleFirstId && draw.CtlID < kLayerStyleFirstId + xfx::layer_styles.size();
     const auto& palette = colors();
     paint_button_surface(draw);
+    const auto ink = draw.itemState & ODS_DISABLED ? palette.disabled : palette.text;
+    if (style) {
+        panel_label(draw.hDC, xfx::layer_styles[draw.CtlID - kLayerStyleFirstId].short_label,
+                    draw.rcItem, ink, DT_CENTER, TextRole::Cell);
+        RestoreDC(draw.hDC, saved);
+        return;
+    }
     wchar_t text[256]{}; GetWindowTextW(draw.hwndItem, text, 256);
-    SetBkMode(draw.hDC, TRANSPARENT);
-    SetTextColor(draw.hDC, draw.itemState & ODS_DISABLED ? palette.disabled : palette.text);
     RECT text_rect = draw.rcItem;
-    DrawTextW(draw.hDC, text, -1, &text_rect, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    if (draw.CtlID == kUpdateId) {
+        // Keep the label readable even when a version number fills a narrow button.
+        const int label = panel_label_width(draw.hDC, text);
+        const int icon = ui_px(24);
+        if (label && label + icon + ui_px(8) <= text_rect.right - text_rect.left) {
+            const LONG x = (text_rect.left + text_rect.right - label - icon) / 2;
+            const RECT glyph{x, text_rect.top, x + icon, text_rect.bottom};
+            xfx::icons::draw(draw.hDC, glyph, xfx::icons::Tool::Update,
+                draw.itemState & ODS_DISABLED ? palette.disabled : palette.icon, g_state->ui_dpi);
+            text_rect.left += icon;
+        }
+    }
+    panel_label(draw.hDC, text, text_rect, ink, DT_CENTER);
     RestoreDC(draw.hDC, saved);
 }
+
 struct ModalGuard {
     ModalGuard() { if (g_state) ++g_state->modal_depth; }
     ~ModalGuard() { if (g_state && g_state->modal_depth) --g_state->modal_depth; }
@@ -1331,10 +1404,10 @@ UINT current_hotkey_modifiers() {
 void update_trace(const std::string& text, bool always = false);
 std::wstring item_display_label(const xfx::CatalogItem& item);
 
-// Index of the second-strip cell under the given screen point, or -1.
 void set_status(const std::wstring& message, bool success = false);
+// Only visible drop targets can accept a release, never the last rectangle of a hidden cell.
 int slot_row_cell_at(POINT point) {
-    if (!g_state) return -1;
+    if (!g_state || (!g_state->drop_tray_visible && !shortcut_list_mode())) return -1;
     // A couple of pixels of tolerance: cells are 56 px wide at 100 %, and releasing a hair
     // outside a cell used to end the drag with nothing happening at all. A near miss must
     // bind, not silently fail.
@@ -1413,12 +1486,9 @@ void paint_drag_ghost(HWND window, HDC dc) {
     xfx::paint_round_rect(dc, card, c.selected, static_cast<float>(ui_px(5)), std::nullopt);
     wchar_t text[256]{};
     GetWindowTextW(window, text, 256);
-    if (g_state && g_state->font) SelectObject(dc, g_state->font);
-    SetBkMode(dc, TRANSPARENT);
-    SetTextColor(dc, c.selected_text);
     RECT label = card;
     label.left += ui_px(8); label.right -= ui_px(8);
-    DrawTextW(dc, text, -1, &label, DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS | DT_NOPREFIX);
+    panel_label(dc, text, label, c.selected_text);
 }
 
 LRESULT CALLBACK drag_ghost_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) {
@@ -1467,11 +1537,7 @@ void update_drag_ghost(int target, POINT cursor) {
     HDC dc = GetDC(g_state->window);
     int text_width = 120;
     if (dc) {
-        const HGDIOBJ previous = g_state->font ? SelectObject(dc, g_state->font) : nullptr;
-        SIZE measured{};
-        if (GetTextExtentPoint32W(dc, text.c_str(), static_cast<int>(text.size()), &measured))
-            text_width = measured.cx;
-        if (previous) SelectObject(dc, previous);
+        text_width = panel_label_width(dc, text.c_str());
         ReleaseDC(g_state->window, dc);
     }
     const int width = (std::min)(MulDiv(260, dpi, 96), text_width + MulDiv(20, dpi, 96));
@@ -1504,6 +1570,8 @@ void update_result_drag_target(std::optional<POINT> event_cursor = {}) {
             g_state->result_click_redraw_held=false;
             SendMessageW(g_state->results,WM_SETREDRAW,TRUE,0);
         }
+        // A release without a prior drag must not bind to a target never shown.
+        if (!shortcut_list_mode() && !event_cursor && drag_button_is_held()) set_drop_tray(true);
     }
     const int target = slot_row_cell_at(cursor);
     // Position is per move/tick. Only status and target highlights are transition-based.
@@ -1519,7 +1587,7 @@ void update_result_drag_target(std::optional<POINT> event_cursor = {}) {
         set_status(std::wstring(target >= 9 ? L"松开绑定到第一排 " : L"松开绑定到第二排 ") +
             std::to_wstring(target % 9 + 1) + L" 格", true);
     else if (g_state->result_drag_armed)
-        set_status(L"正在拖动：把结果拖到下面的快捷栏格子上再松手");
+        set_status(L"拖到快捷栏绑定  ·  Esc 取消");
     invalidate_drop_target(target);
 }
 
@@ -1663,10 +1731,10 @@ void set_status(const std::wstring& message, bool success) {
             (std::wstring(L"绑定到")+(g_state->replacement_slot>=9?L"第一排 ":L"第二排 ")+
              std::to_wstring(g_state->replacement_slot%9+1)+L" 格 · Enter 绑定 · Esc 取消 · "+message):message;
         const bool important = g_state->replacement_slot >= 0 || message.find(L"失败") != std::wstring::npos || message.find(L"不可用") != std::wstring::npos ||
-            message.find(L"部分完成") != std::wstring::npos;
+            message.find(L"部分完成") != std::wstring::npos || message.find(L"时间线") != std::wstring::npos;
         if (important != g_state->status_important) {
             g_state->status_important = important;
-            SendMessageW(g_state->status, WM_SETFONT, reinterpret_cast<WPARAM>(important ? g_state->font : g_state->status_font), FALSE);
+            SendMessageW(g_state->status, WM_SETFONT, reinterpret_cast<WPARAM>(important ? g_state->font : g_state->caption_font), FALSE);
         }
         SetWindowTextW(g_state->status, visible_message.c_str());
         const bool had_expiry = g_state->status_expires != 0;
@@ -1677,9 +1745,12 @@ void set_status(const std::wstring& message, bool success) {
 }
 
 void set_font(HWND control) {
-    if (g_state && g_state->font && control) SendMessageW(control, WM_SETFONT,
-                                                            reinterpret_cast<WPARAM>(g_state->font), IsWindowVisible(control));
-    if (g_state && control && control == g_state->search)
+    if (!g_state || !control || !g_state->font) return;
+    const bool caption = control == g_state->count || control == g_state->version_label ||
+        (control == g_state->status && !g_state->status_important);
+    const auto font = caption ? g_state->caption_font : g_state->font;
+    SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(font), IsWindowVisible(control));
+    if (control == g_state->search)
         SendMessageW(control, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, 0);
 }
 
@@ -1753,13 +1824,26 @@ bool point_is_window_edge(HWND hwnd, POINT screen_point) {
 
 bool point_in_search_surface(HWND hwnd, POINT client_point);
 
+// Only unused frame space is draggable. The 14px frame overlaps the outer
+// shortcut/style buttons as well as the compact actions along the bottom.
+// Test the actual HWND bounds so DPI, narrow layouts and hidden rows agree.
+bool point_hits_edge_action(HWND parent, POINT point) {
+    const HWND child = ChildWindowFromPointEx(parent, point, CWP_SKIPINVISIBLE | CWP_SKIPTRANSPARENT);
+    if (!child || child == parent) return false;
+    const int id = GetDlgCtrlID(child);
+    if (id == kFilterId || id == kResultsId || (GetWindowLongPtrW(child, GWL_STYLE) & WS_TABSTOP)) return true;
+    // Some settings buttons deliberately stay outside the keyboard tab order.
+    wchar_t cls[16]{};
+    return GetClassNameW(child, cls, 16) && lstrcmpiW(cls, L"Button") == 0;
+}
+
 bool forward_edge_drag(HWND child, UINT message, WPARAM wparam, LPARAM lparam) {
     if (!g_state || !g_state->window || g_state->modal_depth || message != WM_LBUTTONDOWN) return false;
     POINT point{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
     ClientToScreen(child, &point);
     ScreenToClient(g_state->window, &point);
-    if (point_in_search_surface(g_state->window, point) ||
-        !point_is_drag_edge(g_state->window, point)) return false;
+    if (!point_is_drag_edge(g_state->window, point) || point_in_search_surface(g_state->window, point) ||
+        point_hits_edge_action(g_state->window, point)) return false;
     SendMessageW(g_state->window, WM_LBUTTONDOWN, wparam, MAKELPARAM(point.x, point.y));
     return true;
 }
@@ -1800,9 +1884,9 @@ void toggle_favorite();
 void toggle_favorite_key(const std::wstring& key);
 void toggle_pinned(const std::wstring& key);
 void assign_next_slot();
+bool contains_key(const std::vector<std::wstring>& values, const std::wstring& key);
 ResultAction result_action_at_point(POINT point);
 void update_result_tooltip(ResultAction action, int row, bool mode_changed = false);
-bool shortcut_list_mode();
 std::wstring slot_display_label(int slot);
 std::wstring item_key(const xfx::CatalogItem& item);
 void assign_slot(int slot);
@@ -1810,7 +1894,7 @@ xfx::ScriptReply execute_slot(int slot, std::uint64_t request_id = 0);
 void populate_results(bool resize_window = true, bool update_status = true, bool preserve_selection = false,
                       bool edit_only = false);
 void rebuild_customized_catalog();
-void adjust_console_height(bool settings_transition = false);
+void adjust_console_height();
 void queue_native_snapshot();
 xfx::BridgeCompletion prepare_current_snapshot(fs::path& target);
 xfx::BridgeCompletion render_current_snapshot(const fs::path& target);
@@ -1822,22 +1906,6 @@ void tick_updates();
 xfx::BridgeCompletion perform_update(bool check_only = false);
 void clear_result_data();
 bool add_tooltip_for_control(HWND parent, HWND tooltip, HWND control, UINT_PTR id, const wchar_t* text);
-
-// The two shortcut groups (favourites strip and the nth-result keys) share the digit
-// row, so they may never resolve to the same combination. This table is the single
-// source of truth for the dropdown text and for conflict detection.
-struct ShortcutChoice {
-    const wchar_t* label;   // shown in the dropdown
-    const wchar_t* modifier; // "" = no modifier
-};
-inline constexpr std::array<ShortcutChoice, 6> kShortcutChoices{{
-    {L"关闭", L""},
-    {L"不设（直接按 1-9）", L""},
-    {L"Ctrl + 数字", L"Ctrl"},
-    {L"Alt + 数字", L"Alt"},
-    {L"Shift + 数字", L"Shift"},
-    {L"Ctrl + Alt + 数字", L"Ctrl+Alt"},
-}};
 
 // Ready-made summon shortcuts. Recording a chord into a hidden control depended on the
 // host, the IME and whether RegisterHotKey still owned the combination, which is why the
@@ -1856,51 +1924,6 @@ inline constexpr std::array<const wchar_t*, 11> kHotkeyChoices{{
     L"Ctrl+Shift+F",
     L"Ctrl+Alt+F",
 }};
-
-// True when both groups are enabled and would answer the same key combination.
-bool shortcut_groups_conflict(const xfx::Settings& settings) {
-    if((settings.show_slot_row && settings.slot_row_modifier.empty()) ||
-       (settings.result_digit_shortcut && settings.result_digit_modifier.empty()))return true;
-    if (!settings.show_slot_row || !settings.result_digit_shortcut) return false;
-    return settings.slot_row_modifier == settings.result_digit_modifier;
-}
-
-// Rewrites the dropdown labels so a combination the other group already owns is marked.
-// The user sees the conflict where the choice is made, not after the fact.
-void refresh_shortcut_choice_labels();
-
-// Parses one configured modifier name ("Ctrl", "Alt", "Shift", "Win", "Ctrl+Alt").
-// Returns 0 when the text is empty, which means "no modifier".
-// Dropdown index for a stored modifier, matching kShortcutChoices exactly:
-// 0 = 关闭, 1 = 不设（无修饰键）, 2 = Ctrl, 3 = Alt, 4 = Shift, 5 = Ctrl+Alt.
-int modifier_combo_index(const std::wstring& text) {
-    if (text.empty()) return 1;
-    if (text == L"Ctrl") return 2;
-    if (text == L"Alt") return 3;
-    if (text == L"Shift") return 4;
-    if (text == L"Ctrl+Alt") return 5;
-    return 1;
-}
-
-UINT modifier_from_text(const std::wstring& text) {
-    UINT modifiers = 0;
-    size_t start = 0;
-    while (start <= text.size()) {
-        auto end = text.find(L'+', start);
-        if (end == std::wstring::npos) end = text.size();
-        std::wstring token = text.substr(start, end - start);
-        while (!token.empty() && iswspace(token.front())) token.erase(token.begin());
-        while (!token.empty() && iswspace(token.back())) token.pop_back();
-        for (auto& character : token) character = static_cast<wchar_t>(std::towupper(character));
-        if (token == L"CTRL" || token == L"CONTROL") modifiers |= MOD_CONTROL;
-        else if (token == L"ALT") modifiers |= MOD_ALT;
-        else if (token == L"SHIFT") modifiers |= MOD_SHIFT;
-        else if (token == L"WIN" || token == L"WINDOWS") modifiers |= MOD_WIN;
-        start = end + 1;
-        if (end == text.size()) break;
-    }
-    return modifiers;
-}
 
 #ifdef XFX_CONSOLE_TEST
 std::optional<UINT> g_test_keyboard_modifiers;
@@ -1921,21 +1944,9 @@ UINT current_modifiers() {
 bool digit_shortcut_allowed() {
     return g_state && IsWindowVisible(g_state->window) && IsWindowEnabled(g_state->window) &&
         !g_state->settings_visible && !g_state->modal_depth && !g_state->search_composing && !g_state->applying_item &&
-        g_state->replacement_slot < 0 && !g_state->result_drag_armed && !g_state->result_click_pending;
+        g_state->replacement_slot < 0 && !g_state->results_dirty && !g_state->result_drag_armed && !g_state->result_click_pending;
 }
-bool dispatch_digit_shortcut(WPARAM key, LPARAM flags, bool in_search, UINT message) {
-    if(!digit_shortcut_allowed() || key<'1' || key>'9')return false;
-    // One focus-aware priority table: bare = primary (except text entry),
-    // configured modifier = secondary, then results. Legacy conflicts never fall through.
-    return try_digit_shortcut(key,flags,in_search,message) ||
-           try_result_digit_shortcut(key,flags,in_search,message);
-}
-
-// Alt+digit arrives as WM_SYSKEYDOWN. GetKeyState(VK_MENU) is not reliable there: the state
-// reflects the calling thread's queue, and AE's UI thread routinely has Alt consumed by its
-// own accelerator handling, so the probe reports "no modifier" while the message itself says
-// otherwise. A WM_SYSKEYDOWN exists ONLY because Alt is held, so the message type is the
-// authoritative signal for that modifier.
+// Treat system key messages as reserved, even if the host consumed Alt.
 bool syskey_implies_alt(UINT message) {
     return message == WM_SYSKEYDOWN || message == WM_SYSKEYUP || message == WM_SYSCHAR;
 }
@@ -1944,57 +1955,39 @@ bool syskey_implies_alt(UINT message) {
 UINT modifiers_for_message(UINT message) {
     return current_modifiers() | (syskey_implies_alt(message) ? MOD_ALT : 0u);
 }
-bool try_digit_shortcut(WPARAM key, LPARAM flags, bool in_search, UINT message) {
-    if (!digit_shortcut_allowed() || key < '1' || key > '9') return false;
-    const int slot = static_cast<int>(key - '1');
-    const UINT held = modifiers_for_message(message);
-    // The first, always-visible slot row owns bare digits on the empty home page.
-    // It must not depend on enabling or binding the independent second strip.
-    if (held==0 && (!in_search || !GetWindowTextLengthW(g_state->search))) {
-        if (!(flags & (1L << 30))) {
-            if (g_state->settings.slots[slot].empty()) begin_slot_replacement(slot + 9);
-            else execute_slot(slot);
-        }
-        return true;
-    }
-    if (!g_state->settings.show_slot_row) return false;
-    const UINT required = modifier_from_text(g_state->settings.slot_row_modifier);
-    if (required==0 || held != required) return false;
-    if (g_state->settings.row_slots[static_cast<size_t>(slot)].empty()) {
-        if (!(flags & (1L << 30))) begin_slot_replacement(slot);
-        return true;
-    }
-    if (!(flags & (1L << 30))) execute_row_slot(slot);
-    return true;
-}
 
-// Applies the Nth visible search result with the number keys 1-9.
-// The keypad remains text. Only the configured modifier activates a result.
-bool try_result_digit_shortcut(WPARAM key, LPARAM flags, bool in_search, UINT message) {
-    if (!digit_shortcut_allowed() || !g_state->settings.result_digit_shortcut) return false;
-    // Only the main-row digits 1-9. The numeric keypad is deliberately excluded so it
-    // always types plain numbers. The digit itself is fixed: only the modifier prefix
-    // is configurable, because the numbering drawn on screen is the contract.
-    if (key < '1' || key > '9') return false;
-    const UINT required = modifier_from_text(g_state->settings.result_digit_modifier);
-    if (required==0 || modifiers_for_message(message) != required) return false;
-    // The favourites strip and the settings page own their keys.
-    if (shortcut_list_mode() || g_state->settings_visible) return false;
-    // The digits address the rows the user can SEE, not the absolute head of the
-    // list. Scrolling changes which items the same digits apply, which is what the
-    // numbering drawn on screen promises.
+void apply_home_cell(int cell);
+
+// The visible page is the sole owner of unmodified top-row digits. Zero
+// matches, a different focused child, or an empty filter cannot expose the
+// home row underneath a search. Numpad and IME input are never shortcuts.
+bool dispatch_digit_shortcut(WPARAM key, LPARAM flags, UINT message) {
+    if (key < '1' || key > '9' || modifiers_for_message(message) || !g_state || g_state->search_composing) return false;
+    if ((flags & (1L << 30)) && key == g_state->held_digit) return true;
+    g_state->held_digit = 0;
+    if (!digit_shortcut_allowed()) return false;
+    const auto& home = g_state->home;
+    if (home.text_entry) return false;
+    const bool grid = shortcut_list_mode();
+    if (!grid && !g_state->settings.result_digit_shortcut) return false;
+    if ((flags & (1L << 30)) || home.tab == PluginState::HomeNavigation::Tab::Pending) return true;
+    g_state->held_digit = key;
+    if (grid) {
+        apply_home_cell(static_cast<int>(key - '1'));
+        return true;
+    }
     const LRESULT top = SendMessageW(g_state->results, LB_GETTOPINDEX, 0, 0);
     const int offset = top == LB_ERR ? 0 : static_cast<int>(top);
     const int row = offset + static_cast<int>(key - '1');
     const LRESULT count = SendMessageW(g_state->results, LB_GETCOUNT, 0, 0);
     RECT bounds{}, client{};
+    if (count <= 0) { set_status(L"没有匹配结果，未应用任何效果"); return true; }
     if (row >= count || !GetClientRect(g_state->results, &client) ||
         SendMessageW(g_state->results, LB_GETITEMRECT, row, reinterpret_cast<LPARAM>(&bounds)) == LB_ERR ||
         bounds.top < 0 || bounds.bottom > client.bottom) {
         set_status(L"当前未显示第 " + std::to_wstring(row - offset + 1) + L" 条，请先滚动列表");
         return true;
     }
-    if (flags & (1L << 30)) return true; // auto-repeat: consume, apply once
     SendMessageW(g_state->results, LB_SETCURSEL, static_cast<WPARAM>(row), 0);
     execute_selected();
     return true;
@@ -2011,7 +2004,7 @@ template<typename Callback> LRESULT guarded_callback(Callback action) {
 
 struct ToolbarLayout {
     RECT search_surface{}, search_edit{}, filter{};
-    RECT buttons[3]{};
+    RECT buttons[2]{};
 };
 
 int search_line_height(HWND hwnd) {
@@ -2040,7 +2033,7 @@ ToolbarLayout toolbar_layout(HWND hwnd) {
     const int button_size = kToolbarButtonSize;
     const int button_gap = kToolbarGap;
     const int right_margin = 8;
-    constexpr int kToolbarButtons = 3;
+    constexpr int kToolbarButtons = 2;
     const int tools_left = width - (button_size * kToolbarButtons +
         button_gap * (kToolbarButtons - 1) + right_margin);
     // Keep the toolbar rectangles ordered even if the host restores a window
@@ -2062,7 +2055,7 @@ ToolbarLayout toolbar_layout(HWND hwnd) {
     const int edit_right = (std::max)(px(35), px(search_surface_right - 4));
     result.search_edit = {px(34), line_top, edit_right, line_top + bounded_line_height};
     result.filter = rect(filter_left, center_y - 18, filter_left + 64, center_y + 18);
-    for (int index = 0; index < 3; ++index) {
+    for (int index = 0; index < kToolbarButtons; ++index) {
         const int left = tools_left + index * (button_size + button_gap);
         result.buttons[index] = rect(left, center_y - button_size / 2,
             left + button_size, center_y + button_size / 2);
@@ -2071,7 +2064,7 @@ ToolbarLayout toolbar_layout(HWND hwnd) {
 }
 
 bool point_in_search_surface(HWND hwnd, POINT point) {
-    return g_state && hwnd == g_state->window && IsWindow(g_state->search) &&
+    return g_state && !g_state->settings_visible && hwnd == g_state->window && IsWindow(g_state->search) &&
         IsWindowEnabled(g_state->search) && PtInRect(&g_state->search_surface_bounds,point);
 }
 
@@ -2080,6 +2073,9 @@ bool point_in_search_surface(HWND hwnd, POINT point) {
 constexpr int kHotkeyPollTimerId = 0xB010;
 constexpr UINT kHotkeyPollIntervalMs = 15;
 
+#include "settings_page.h"
+using HomeNavigation = PluginState::HomeNavigation;
+#include "home_navigation.h"
 #include "search_navigation.h"
 
 LRESULT CALLBACK search_edit_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) {
@@ -2090,8 +2086,13 @@ LRESULT CALLBACK search_edit_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM
         return TRUE;
     }
     if (forward_edge_drag(hwnd, message, wparam, lparam)) return 0;
+    if (home_tab_up(message, wparam)) return 0;
+    if (message == WM_KILLFOCUS || message == WM_IME_STARTCOMPOSITION || message == WM_CANCELMODE) end_home_tab();
+    if (message == WM_LBUTTONDOWN) enter_number_input();
     if(message==WM_IME_STARTCOMPOSITION) {
         g_state->search_composing=true;
+        g_state->held_digit = 0;
+        g_state->consumed_digit_scan = -1;
         InvalidateRect(hwnd, nullptr, FALSE);
     }
     if(message==WM_IME_ENDCOMPOSITION || message==WM_NCDESTROY)g_state->search_composing=false;
@@ -2110,32 +2111,31 @@ LRESULT CALLBACK search_edit_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM
 #endif
         PAINTSTRUCT paint{};HDC dc=message==WM_PAINT?BeginPaint(hwnd,&paint):reinterpret_cast<HDC>(wparam);
         RECT rect{};GetClientRect(hwnd,&rect);FillRect(dc,&rect,g_state->search_brush);
-        const int saved=SaveDC(dc);
-        const auto font = reinterpret_cast<HFONT>(SendMessageW(hwnd, WM_GETFONT, 0, 0));
-        SelectObject(dc,font ? font : g_state->font);SetBkMode(dc,TRANSPARENT);SetTextColor(dc,colors().muted);
         wchar_t cue[256]{};
         if(!SendMessageW(hwnd,EM_GETCUEBANNER,reinterpret_cast<WPARAM>(cue),256))
             wcscpy_s(cue,kSearchCue);
-        DrawTextW(dc,cue,-1,&rect,DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS);
-        if(saved)RestoreDC(dc,saved);if(message==WM_PAINT)EndPaint(hwnd,&paint);return 0;
+        panel_label(dc, cue, rect, colors().muted);
+        if (message == WM_PAINT) EndPaint(hwnd, &paint);
+        return 0;
     }
     if ((message == WM_CHAR || message == WM_SYSCHAR) && g_state->consumed_digit_scan >= 0 &&
         static_cast<int>((lparam >> 16) & 0xff) == g_state->consumed_digit_scan) {
         g_state->consumed_digit_scan = -1;
         return 0;
     }
+    if ((message == WM_KEYUP || message == WM_SYSKEYUP) && wparam == g_state->held_digit) g_state->held_digit = 0;
     if (message == WM_KEYUP || message == WM_SYSKEYUP || message == WM_KILLFOCUS)
         g_state->consumed_digit_scan = -1;
     if (!g_state->search_composing && message == WM_CHAR &&
         (wparam == VK_RETURN || wparam == VK_ESCAPE || wparam == VK_TAB || wparam == 1 || wparam == 6)) return 0;
     if (!g_state->search_composing && (message == WM_KEYDOWN || message == WM_SYSKEYDOWN)) {
         g_state->consumed_digit_scan = -1;
-        // A character is suppressed only if this exact keydown queued/consumed a
-        // shortcut. Nonempty search digits, Shift symbols and IME remain text.
-        if (dispatch_digit_shortcut(wparam,lparam,true,message)) {
+        // Only consume a character that corresponds to a handled digit.
+        if (dispatch_digit_shortcut(wparam,lparam,message)) {
             g_state->consumed_digit_scan = static_cast<int>((lparam >> 16) & 0xff);
             return 0;
         }
+        if (message == WM_KEYDOWN && wparam == VK_TAB && settings_tab(hwnd, lparam)) return 0;
         if (message == WM_KEYDOWN && result_navigation(wparam, lparam, true)) return 0;
     }
     if (message == WM_PAINT) {
@@ -2168,6 +2168,10 @@ void finish_result_drag(bool commit) {
         g_state->result_click_redraw_held=false;
         if(IsWindow(list)) {SendMessageW(list,WM_SETREDRAW,TRUE,0);InvalidateRect(list,nullptr,FALSE);}
     }
+    if (g_state->drop_tray_visible) {
+        set_drop_tray(false);
+        if (!commit) set_status(L"已取消拖动", true);
+    }
     if(commit && target>=0 && row>=0 && !key.empty())assign_row_slot_dragged(target,row,std::move(key));
 }
 void handle_drag_poll() {
@@ -2191,8 +2195,27 @@ void handle_drag_poll() {
     finish_result_drag(false);
 }
 
+// Empty action space must not turn into an invisible button when a list opens
+// under a stationary pointer. Active marks can always be toggled directly.
+struct ResultMarks {
+    bool pinned{}, favorite{};
+    bool active(ResultAction action) const {
+        return (action == ResultAction::Pin && pinned) || (action == ResultAction::Favorite && favorite);
+    }
+};
+
+ResultMarks result_marks(const xfx::CatalogItem& item) {
+    const auto& s = g_state->settings;
+    if (s.pinned.empty() && s.favorites.empty()) return {};
+    const auto key = item_key(item);
+    return {contains_key(s.pinned, key), contains_key(s.favorites, key)};
+}
+
 LRESULT CALLBACK results_list_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) {
     return guarded_callback([&]() -> LRESULT {
+    if (home_tab_up(message, wparam)) return 0;
+    if (message == WM_KILLFOCUS || message == WM_CANCELMODE) end_home_tab();
+    if (recent_visible() && recent_pointer(hwnd, message, wparam, lparam)) return 0;
     // Keep one stable row lookup contract for clicks, menus, drag and keyboard.
     if (message == LB_GETITEMDATA) {
         if (!g_state || hwnd != g_state->results || wparam >= g_state->displayed_results.size()) return LB_ERR;
@@ -2208,7 +2231,7 @@ LRESULT CALLBACK results_list_proc(HWND hwnd, UINT message, WPARAM wparam, LPARA
         PAINTSTRUCT paint{};HDC target=BeginPaint(hwnd,&paint);
         {
             BufferedSurface frame(target,paint.rcPaint,hwnd);const HDC dc=frame.dc();
-            FillRect(dc,&paint.rcPaint,g_state->input_brush);
+            FillRect(dc,&paint.rcPaint,g_state->displayed_home.empty() ? g_state->input_brush : g_state->background_brush);
             CallWindowProcW(g_results_proc,hwnd,WM_PRINTCLIENT,reinterpret_cast<WPARAM>(dc),PRF_CLIENT);
 #ifdef XFX_CONSOLE_TEST
             if(dc!=target)++g_test_result_buffered_paint_count;
@@ -2216,23 +2239,20 @@ LRESULT CALLBACK results_list_proc(HWND hwnd, UINT message, WPARAM wparam, LPARA
         }
         EndPaint(hwnd,&paint);return 0;
     }
-    bool result_action_click = false;
+    auto pressed_cell = ResultAction::None;
     if (message == WM_LBUTTONDOWN) {
         const LRESULT hit = SendMessageW(hwnd, LB_ITEMFROMPOINT, 0, lparam);
-        if (!HIWORD(hit)) {
-            result_action_click = result_action_at_point(
-                {GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)}) != ResultAction::None;
-        }
+        if (!HIWORD(hit)) pressed_cell = result_action_at_point({GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)});
         // Record the gesture as it arrives. A drag that does nothing on the user's machine
         // is indistinguishable from one that was never delivered; this settles it.
         if (g_state->settings.show_slot_row) update_trace("result-down row=" + std::to_string(HIWORD(hit) ? -1 : static_cast<int>(LOWORD(hit))) +
             " x=" + std::to_string(GET_X_LPARAM(lparam)) + " y=" + std::to_string(GET_Y_LPARAM(lparam)) +
             " modal=" + std::to_string(g_state->modal_depth) +
             " applying=" + (g_state->applying_item ? "1" : "0") +
-            " action=" + (result_action_click ? "1" : "0") +
+            " action=" + (pressed_cell != ResultAction::None ? "1" : "0") +
             " strip=" + (g_state->settings.show_slot_row ? "1" : "0"));
     }
-    if (!result_action_click && forward_edge_drag(hwnd, message, wparam, lparam)) return 0;
+    if (pressed_cell == ResultAction::None && forward_edge_drag(hwnd, message, wparam, lparam)) return 0;
     if (message == WM_MOUSEMOVE && g_state->result_drag_armed) {
         // Dragging a result towards the strip: follow the real cursor instead of the
         // reported position, and repaint the cells directly. They are ownerdraw child
@@ -2273,6 +2293,7 @@ LRESULT CALLBACK results_list_proc(HWND hwnd, UINT message, WPARAM wparam, LPARA
         RECT previous_selection_rect{};
         RECT next_selection_rect{};
         if (row >= 0) {
+            if (!g_state->displayed_home.empty() && !g_state->home.text_entry) home_cursor(row, false);
             const LRESULT current_selection = SendMessageW(hwnd, LB_GETCURSEL, 0, 0);
             if (current_selection != row) {
                 const bool has_previous_selection = current_selection >= 0 &&
@@ -2329,10 +2350,17 @@ LRESULT CALLBACK results_list_proc(HWND hwnd, UINT message, WPARAM wparam, LPARA
         const int row = HIWORD(hit) ? -1 : static_cast<int>(LOWORD(hit));
         if (defer_result_click(message, row,
             g_state->modal_depth != 0 || g_state->applying_item)) {
+            if (pressed_cell != ResultAction::None && SendMessageW(hwnd, LB_GETCURSEL, 0, 0) != row) {
+                if (static_cast<size_t>(row) >= g_state->displayed_results.size()) return 0;
+                if (!result_marks(*g_state->displayed_results[row]).active(pressed_cell)) {
+                    // First press in blank space reveals the row actions, never applies or binds.
+                    SendMessageW(hwnd, LB_SETCURSEL, row, 0);
+                    return 0;
+                }
+            }
             g_state->result_click_pending = true;
             g_state->result_click_row = row;
-            g_state->result_click_action = result_action_at_point(
-                {GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)});
+            g_state->result_click_action = pressed_cell;
             // Preserve LISTBOX's normal focus behavior without dispatching its
             // default click painting.
             SendMessageW(hwnd, WM_SETREDRAW, FALSE, 0);
@@ -2391,6 +2419,7 @@ LRESULT CALLBACK results_list_proc(HWND hwnd, UINT message, WPARAM wparam, LPARA
         SendMessageW(hwnd,WM_SETREDRAW,FALSE,0);
         SendMessageW(hwnd,LB_SETCURSEL,row,0);
         SendMessageW(hwnd,WM_SETREDRAW,TRUE,0);
+        if (shortcut_list_mode()) { leave_number_input(); home_cursor(row, false); }
         if(action!=ResultAction::None && item.item_type!=L"empty") {
             const auto key=item_key(item);
             if(action==ResultAction::Pin)toggle_pinned(key);
@@ -2437,12 +2466,13 @@ LRESULT CALLBACK results_list_proc(HWND hwnd, UINT message, WPARAM wparam, LPARA
     }
     if (message == WM_KEYDOWN || message == WM_SYSKEYDOWN) {
         g_state->consumed_digit_scan = -1;
-        if (dispatch_digit_shortcut(wparam,lparam,false,message)) {
+        if (dispatch_digit_shortcut(wparam,lparam,message)) {
             g_state->consumed_digit_scan = static_cast<int>((lparam >> 16) & 0xff);
             return 0;
         }
         if (message == WM_KEYDOWN && result_navigation(wparam, lparam, false)) return 0;
     }
+    if ((message == WM_KEYUP || message == WM_SYSKEYUP) && wparam == g_state->held_digit) g_state->held_digit = 0;
     if (message == WM_KEYUP || message == WM_SYSKEYUP || message == WM_KILLFOCUS)
         g_state->consumed_digit_scan = -1;
     if ((message == WM_CHAR || message == WM_PASTE || message == WM_SYSCHAR) &&
@@ -2524,6 +2554,22 @@ struct SearchRedrawGuard {
     SearchRedrawGuard& operator=(const SearchRedrawGuard&) = delete;
     ~SearchRedrawGuard(){finish();}
 };
+// Reveal binding targets only after lifting a result. Never allocate, update or
+// reserve these nine extra buttons on an ordinary query. Keep the list intact.
+void set_drop_tray(bool visible) {
+    if (visible == g_state->drop_tray_visible) return;
+    if (visible) {
+        const bool ready = g_state->primary_slots_initialized ? sync_primary_slot_controls()
+                                                              : ensure_primary_slot_controls(g_state->window);
+        if (!ready) { set_status(L"无法显示快捷栏，请用结果右侧的加号绑定"); return; }
+        set_status(L"拖到快捷栏绑定  ·  Esc 取消");
+    }
+    SearchRedrawGuard guard(g_state->window);
+    g_state->drop_tray_visible = visible;
+    g_state->layout_pending = g_state->geometry_paint_pending = true;
+    adjust_console_height();
+}
+
 
 std::wstring filter_name() {
     const LRESULT selected = SendMessageW(g_state->filter, CB_GETCURSEL, 0, 0);
@@ -2592,7 +2638,9 @@ void update_result_tooltip(ResultAction action, int row, bool mode_changed) {
     case ResultAction::Shortcut: g_state->result_tooltip = g_state->replacement_slot >= 0 ? L"绑定到正在编辑的槽位" : L"添加到第一排的下一个空槽"; break;
     case ResultAction::None: g_state->result_tooltip = g_state->replacement_slot >= 0 ? L"点击绑定，不会应用到图层" : L"鼠标左键应用；右键打开更多操作"; break;
     }
-    if (shortcut_list_mode() && row >= 0 && row < 9) {
+    if (recent_visible()) {
+        g_state->result_tooltip = L"最近使用 · 单击应用，松开 Tab 返回";
+    } else if (shortcut_list_mode() && row >= 0 && row < 9) {
         g_state->result_tooltip = L"快捷槽 " + std::to_wstring(row + 1) + L"：" + slot_display_label(row) +
             (g_state->settings.slots[row].empty() ? L"\n点击搜索并绑定" : L"\n单击应用；Shift+单击替换；右键更多");
     }
@@ -2635,6 +2683,7 @@ void update_results_list_style(bool shortcut_mode) {
             bounds.left,bounds.top,bounds.right-bounds.left,bounds.bottom-bounds.top,
             parent_window,reinterpret_cast<HMENU>(static_cast<INT_PTR>(kResultsId)),nullptr,nullptr);
         if(!replacement)throw std::runtime_error("无法创建搜索列表，原结果已保留");
+        theme_result_scrollbar(replacement);
         set_font(replacement);
         const auto base_proc=reinterpret_cast<WNDPROC>(SetWindowLongPtrW(replacement,
             GWLP_WNDPROC,reinterpret_cast<LONG_PTR>(results_list_proc)));
@@ -2668,7 +2717,7 @@ void remember_recent(const std::wstring& key) {
 void describe_results(const wchar_t* query, const std::wstring& filter, bool desired_shortcut_mode) {
     const int rows = g_state->last_result_rows;
     if (desired_shortcut_mode) {
-        set_status(L"1–9 执行快捷槽 · 点空槽绑定 · Tab 切换筛选");
+        set_status(g_state->home.text_entry ? kInputHelp : g_state->settings.show_slot_row ? kHomeHelp : kRecentHelp);
     } else if (!rows && !*query && filter == L"收藏") {
         set_status(L"还没有收藏 · 点结果右侧的星标添加 · Esc 返回全部");
     } else if (!rows && !*query && filter == L"最近") {
@@ -2677,8 +2726,11 @@ void describe_results(const wchar_t* query, const std::wstring& filter, bool des
         const std::wstring label = *query ? L"没有匹配「" + std::wstring(query) + L"」" : L"暂无" + filter;
         set_status(label + (filter == L"全部" ? L" · 试试拼音或英文名" : L" · Tab 切换筛选"));
     } else {
-        const auto count = L"命中 " + std::to_wstring(rows) + L" 条";
-        set_status(g_state->replacement_slot >= 0 ? count : count + L" · ↑↓ 选择 · Enter 应用 · Tab / Shift+Tab 筛选");
+        const auto& items = g_state->displayed_results;
+        const auto unit = g_state->mixed_results || items.empty() ? L" 条" :
+            items.front()->item_type == L"preset" ? L" 个预设" : L" 个效果";
+        const auto count = L"命中 " + std::to_wstring(rows) + unit;
+        set_status(g_state->replacement_slot >= 0 ? count : count + L"  ·  " + (g_state->home.text_entry ? kInputHelp : kResultHelp));
     }
 }
 
@@ -2692,19 +2744,14 @@ void populate_results(bool resize_window, bool update_status, bool preserve_sele
     const bool desired_shortcut_mode = g_state->replacement_slot < 0 && !*query && filter == L"全部";
     const bool was_shortcut_mode = (GetWindowLongW(g_state->results, GWL_STYLE) & LBS_MULTICOLUMN) != 0;
     if(g_state->settings_visible){g_state->results_dirty=true;return;}
-    // Pay first-use native creation before publishing the new result view. A
-    // resource failure must NOT leave old home-slot rows masquerading as this query:
-    // still publish the real search results, report the absent strip, retry next time.
-    const bool primary_was_initialized=g_state->primary_slots_initialized;
-    bool primary_ready=desired_shortcut_mode || ensure_primary_slot_controls(g_state->window);
-    // A retry may create buttons while query/results/window dimensions are all
-    // unchanged. It still needs one placement/show pass for the fresh HWNDs.
-    if(!primary_was_initialized && g_state->primary_slots_initialized) g_state->layout_pending=true;
-    if (primary_was_initialized) primary_ready = sync_primary_slot_controls() && primary_ready;
 #ifdef XFX_CONSOLE_TEST
     ++g_test_search_count;
 #endif
     const bool list_style_changed = was_shortcut_mode != desired_shortcut_mode;
+    if (list_style_changed || !desired_shortcut_mode) end_home_tab();
+    if (desired_shortcut_mode && !g_state->settings.show_slot_row && g_state->home.cursor >= 9)
+        home_cursor(g_state->home.cursor - 9, false);
+    if (list_style_changed && desired_shortcut_mode) g_state->home = {};
     // The nine shortcut cells have independent placeholder lifetimes. A search
     // view instead borrows the immutable index; never allocate a CatalogItem per hit.
     std::vector<xfx::CatalogItem> home;
@@ -2762,6 +2809,9 @@ void populate_results(bool resize_window, bool update_status, bool preserve_sele
                 throw std::runtime_error("无法更新搜索结果，请重试");
             }
         }
+        // Classify once per published set, never once per row or scroll.
+        g_state->mixed_results = !desired_shortcut_mode && !items.empty() && filter != L"效果" && filter != L"预设" &&
+            std::any_of(items.begin() + 1, items.end(), [&](const auto* hit) { return hit->item_type != items.front()->item_type; });
         g_state->displayed_home = std::move(home);
         g_state->displayed_engine = desired_shortcut_mode ? nullptr : g_state->engine;
         g_state->displayed_results = std::move(items);
@@ -2782,7 +2832,6 @@ void populate_results(bool resize_window, bool update_status, bool preserve_sele
     surface_redraw.finish();
     if (changed && g_state->result_hover_row >= 0) update_result_tooltip(ResultAction::None, -1);
     protect_result_selection();
-    if(!primary_ready) set_status(L"快捷槽控件创建或同步失败；搜索结果仍可用，下次搜索将重试",true);
     if(restore_result_focus && list_style_changed && IsWindowVisible(g_state->results))SetFocus(g_state->results);
 }
 
@@ -3066,6 +3115,9 @@ struct PendingApply {
     std::uint64_t query_revision = 0;
     ULONGLONG deferred_since = 0; // deadline belongs to this action, never to the next one
     ULONGLONG unavailable_since = 0; // only while scripting is unavailable outside a real dialog
+    const xfx::LayerStyle* style = nullptr; // immutable entry in layer_styles
+    xfx::StyleTarget style_target;
+    ULONGLONG style_handoff = 0;
 };
 bool g_apply_runner_active=false;
 unsigned long long g_apply_handoff_generation=0;
@@ -3127,6 +3179,52 @@ static DWORD foreground_process_id() {
     return owner;
 }
 
+// Read only inside the ready AE idle callback. Never keep native handles or
+// carry a previous click's target into a fresh invocation. The script remains
+// authoritative if this version of AE cannot expose a complete layer list.
+#ifdef XFX_CONSOLE_TEST
+xfx::StyleTarget g_test_style_target;
+#endif
+xfx::StyleTarget capture_style_target() {
+#ifdef XFX_CONSOLE_TEST
+    return g_test_style_target;
+#else
+    if (!g_basic) return {};
+    try {
+        AEGP_SuiteHandler suites(g_basic);
+        AEGP_ItemH item = nullptr;
+        AEGP_ItemType type = AEGP_ItemType_NONE;
+        AEGP_CompH comp = nullptr;
+        A_long id = 0;
+        auto* items = suites.ItemSuite8();
+        if (items->AEGP_GetActiveItem(&item) || !item || items->AEGP_GetItemType(item, &type) ||
+            type != AEGP_ItemType_COMP || items->AEGP_GetItemID(item, &id) || !id ||
+            suites.CompSuite10()->AEGP_GetCompFromItem(item, &comp) || !comp) return {};
+        auto* collection = suites.CollectionSuite2();
+        AEGP_Collection2H selected = nullptr;
+        if (suites.CompSuite10()->AEGP_GetNewCollectionFromCompSelection(g_plugin_id, comp, &selected) ||
+            !selected) return {};
+        struct Dispose {
+            decltype(collection) api;
+            AEGP_Collection2H handle;
+            ~Dispose() { api->AEGP_DisposeCollection(handle); }
+        } dispose{collection, selected};
+        A_u_long count = 0;
+        if (collection->AEGP_GetCollectionNumItems(selected, &count)) return {};
+        xfx::StyleTarget target{id, {}};
+        for (A_u_long i = 0; i < count; ++i) {
+            AEGP_CollectionItemV2 entry{};
+            if (collection->AEGP_GetCollectionItemByIndex(selected, i, &entry)) return {};
+            if (entry.type != AEGP_CollectionItemType_LAYER) continue;
+            AEGP_LayerIDVal layer = 0;
+            if (suites.LayerSuite8()->AEGP_GetLayerID(entry.u.layer.layerH, &layer) || !layer) return {};
+            target.layer_ids.push_back(layer);
+        }
+        return target;
+    } catch (...) { return {}; }
+#endif
+}
+
 // Executes one staged apply. Only called from the AEGP idle hook, which is the one
 // context where AE is guaranteed not to be inside a modal loop.
 bool run_pending_apply_on_idle() {
@@ -3135,6 +3233,7 @@ bool run_pending_apply_on_idle() {
     if (g_state && (g_state->modal_depth || g_state->search_composing || g_state->result_click_pending ||
                     g_state->result_drag_armed || g_state->replacement_slot >= 0)) {
         g_pending_applies.front().unavailable_since = 0;
+        g_pending_applies.front().style_handoff = 0;
         g_apply_clear_streak = 0;
         return false;
     }
@@ -3154,6 +3253,7 @@ bool run_pending_apply_on_idle() {
     const bool script_block = !modal_block && waiting.native_match_name.empty() && !host_scripting_available();
     if (!script_block) waiting.unavailable_since = 0;
     if (modal_block || script_block) {
+        waiting.style_handoff = 0; // dialog or service outage: require live selection
         g_apply_clear_streak = 0;
         const auto now = GetTickCount64();
         if (!g_pending_apply_since) {
@@ -3173,6 +3273,10 @@ bool run_pending_apply_on_idle() {
         // Release presentation in this callback, then return to AE's own loop.
         // No PeekMessage(all threads' windows)/Sleep/nested host message pump.
         waiting.presentation_released=true;waiting.presentation_window=g_state->window;
+        if (waiting.style) {
+            waiting.style_target = capture_style_target();
+            waiting.style_handoff = GetTickCount64();
+        }
         waiting.presentation_was_visible=true;g_state->applying_item=true;
         finish_result_drag(false);
         if(g_state->tooltip)SendMessageW(g_state->tooltip,TTM_POP,0,0);
@@ -3249,6 +3353,13 @@ bool run_pending_apply_on_idle() {
             return true;
         }
     }
+    if (job.style && !script_block) {
+        // A later retry must confirm a live target. Only the immediate hide ->
+        // idle transition may repair an empty selection from this request.
+        const bool recent = job.style_handoff && GetTickCount64() - job.style_handoff <= 250;
+        job.style_handoff = 0;
+        job.script = xfx::script_apply_layer_style(job.style->match_name, job.style_target, recent);
+    }
     auto reply = script_block
         ? xfx::ScriptReply{false, false, 0, "AE 脚本服务未恢复，本次未执行，请稍后重试"}
         : (native_reply ? *native_reply : run_ae_script_now(job.script, false));
@@ -3285,10 +3396,12 @@ bool run_pending_apply_on_idle() {
             GetWindowTextLengthW(g_state->search) > 0) {
             SendMessageW(g_state->search, EM_SETSEL, 0, -1);
         }
-        set_status(L"已应用到 " + std::to_wstring(reply.count) + L" 个图层 · 在 AE 中按 Ctrl+Z 撤销", true);
+        if (job.style) set_status(std::wstring(job.style->label) + L"  ·  已应用到 " + std::to_wstring(reply.count) + L" 个图层", true);
+        else set_status(L"已应用到 " + std::to_wstring(reply.count) + L" 个图层 · 在 AE 中按 Ctrl+Z 撤销", true);
     } else {
         const auto prefix = reply.partial ? L"部分完成（" + std::to_wstring(reply.count) + L" 个图层）：" : L"操作失败：";
-        set_status(prefix + utf8_to_wide(reply.message.c_str()));
+        const auto why = utf8_to_wide(reply.message.c_str());
+        set_status(job.style && !reply.partial ? std::wstring(job.style->short_label) + L"：" + why : prefix + why);
     }
     return true;
 }
@@ -3497,9 +3610,17 @@ struct ApplyPresentation {
 };
 
 void execute_layer_style(size_t index) {
-    if (!g_state || index >= xfx::layer_styles.size() || g_state->applying_item || g_state->replacement_slot>=0) return;
-    // Same staging rule as effects: never call the host from a window message.
-    stage_apply(xfx::script_apply_layer_style(xfx::layer_styles[index].match_name), L"", false, true);
+    if (!g_state || index >= xfx::layer_styles.size()) return;
+    if (g_state->replacement_slot >= 0) {
+        set_status(L"正在绑定快捷槽，按 Esc 取消后再点样式");
+        return;
+    }
+    // A click only queues the command. Keep the palette for additional styles.
+    const auto& style = xfx::layer_styles[index];
+    if (stage_apply({}, L"", false, true, {}, false)) {
+        g_pending_applies.back().style = &style;
+        set_status(std::wstring(L"正在应用") + style.label + L"…");
+    }
 }
 
 xfx::ScriptReply execute_item(const xfx::CatalogItem& selected_item, std::uint64_t request_id = 0) {
@@ -3785,8 +3906,7 @@ LRESULT CALLBACK gallery_canvas_proc(HWND hwnd, UINT message, WPARAM wparam, LPA
             FillRect(dc, &client, g_state->background_brush);
             const auto& views = g_state->gallery_model.views();
             if (views.empty()) {
-                SelectObject(dc, g_state->font); SetBkMode(dc, TRANSPARENT); SetTextColor(dc, colors().muted);
-                DrawTextW(dc, L"选择左侧快照进行预览", -1, &client, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                panel_label(dc, L"选择左侧快照进行预览", client, colors().muted, DT_CENTER);
             }
             for (size_t index = 0; index < views.size(); ++index) {
                 const auto& cell = views[index].cell;
@@ -3808,6 +3928,7 @@ LRESULT CALLBACK gallery_canvas_proc(HWND hwnd, UINT message, WPARAM wparam, LPA
                     Gdiplus::SolidBrush ink(Gdiplus::Color(255, GetRValue(colors().muted),
                         GetGValue(colors().muted), GetBValue(colors().muted)));
                     Gdiplus::Font font(dc, g_state->font);
+                    graphics.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAlias);
                     Gdiplus::StringFormat format; format.SetAlignment(Gdiplus::StringAlignmentCenter);
                     format.SetLineAlignment(Gdiplus::StringAlignmentCenter);
                     graphics.DrawString(L"图片无法读取", -1, &font,
@@ -4103,7 +4224,7 @@ LRESULT CALLBACK gallery_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpa
             set_font(button);
             SetWindowSubclass(button, gallery_button_proc, 1, 0);
         }
-        g_state->gallery_status = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_ENDELLIPSIS | SS_LEFTNOWORDWRAP,
+        g_state->gallery_status = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_OWNERDRAW,
             10, 416, 730, 24, hwnd, nullptr, GetModuleHandleW(nullptr), nullptr);
         if (!g_state->gallery_status) return -1;
         set_font(g_state->gallery_status);
@@ -4169,11 +4290,11 @@ LRESULT CALLBACK gallery_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpa
     }
     if (message == WM_DRAWITEM) {
         const auto* draw = reinterpret_cast<DRAWITEMSTRUCT*>(lparam);
+        if (draw->CtlType == ODT_STATIC) { paint_panel_caption(*draw); return TRUE; }
         if (draw->CtlType == ODT_BUTTON) { paint_text_button(*draw); return TRUE; }
         if (draw->CtlType != ODT_LISTBOX) return FALSE;
         if (draw->itemID >= g_state->captures.size()) return TRUE;
         const int saved_dc = SaveDC(draw->hDC);
-        SelectObject(draw->hDC, g_state->font);
         const bool selected = (draw->itemState & ODS_SELECTED) != 0;
         HBRUSH brush = CreateSolidBrush(selected ? colors().selected : colors().background);
         FillRect(draw->hDC, &draw->rcItem, brush); DeleteObject(brush);
@@ -4181,9 +4302,8 @@ LRESULT CALLBACK gallery_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpa
         if (!xfx::draw_cached_thumbnail(draw->hDC, image, g_state->captures[draw->itemID]))
             xfx::draw_capture(draw->hDC, image, g_state->captures[draw->itemID]);
         RECT label = draw->rcItem; label.top = label.bottom - 22; label.left += 6; label.right -= 6;
-        SetTextColor(draw->hDC, selected ? colors().selected_text : colors().text); SetBkMode(draw->hDC, TRANSPARENT);
-        DrawTextW(draw->hDC, g_state->captures[draw->itemID].filename().c_str(), -1, &label,
-            DT_SINGLELINE | DT_END_ELLIPSIS | DT_VCENTER);
+        panel_label(draw->hDC, g_state->captures[draw->itemID].filename().c_str(), label,
+                    selected ? colors().selected_text : colors().text);
         if (saved_dc) RestoreDC(draw->hDC, saved_dc);
         return TRUE;
     }
@@ -4265,15 +4385,23 @@ void apply_imported_settings(const xfx::Settings& imported) {
     normalized.full_resolution_screenshots = true;
     const auto palette = xfx::resolve_theme(normalized.theme_mode, g_state->host_background);
     ThemeBrushes brushes(palette);
-    const auto previous=g_state->settings;
-    // Register first, then save; neither failure may publish the imported model.
-    g_state->settings.hotkey=normalized.hotkey;
-    if(!register_configured_hotkey(false)) {
-        g_state->settings=previous;register_configured_hotkey();
-        throw std::runtime_error("导入快捷键被占用，当前配置已保留。");
+    // Importing unrelated preferences must not release a working summon key.
+    const auto previous = g_state->settings.hotkey;
+    const bool changed = previous != normalized.hotkey;
+    const auto restore_key = [&] {
+        if (!changed) return;
+        g_state->settings.hotkey = previous;
+        register_configured_hotkey();
+    };
+    if (changed) {
+        g_state->settings.hotkey = normalized.hotkey;
+        if (!register_configured_hotkey(false)) {
+            restore_key();
+            throw std::runtime_error("导入快捷键被占用，当前配置已保留。");
+        }
     }
-    try{persist_settings(normalized);}
-    catch(...) {g_state->settings=previous;register_configured_hotkey();throw;}
+    try { persist_settings(normalized); }
+    catch (...) { restore_key(); throw; }
     g_state->settings = std::move(normalized);
     g_state->slot_undo={};update_slot_undo_control();
     g_state->palette = palette;
@@ -4410,6 +4538,7 @@ bool execute_selected() {
     if (!g_state || g_state->settings_visible || g_state->results_dirty || g_state->search_composing ||
         g_state->applying_item || g_state->result_drag_armed || g_state->result_click_pending ||
         !IsWindowVisible(g_state->results)) return false;
+    if (recent_visible()) return false; // the temporary grid never executes the backing list
     const LRESULT selected = SendMessageW(g_state->results, LB_GETCURSEL, 0, 0);
     if (selected == LB_ERR) {
         set_status(L"请先选择一个项目");
@@ -4559,19 +4688,24 @@ void restore_suspended_hotkey() {
     register_configured_hotkey();
 }
 
+std::wstring combo_item_text(HWND combo, LRESULT index) {
+    if (index < 0) return {};
+    const auto length = SendMessageW(combo, CB_GETLBTEXTLEN, index, 0);
+    if (length < 0 || length > 32768) return {};
+    std::wstring label(static_cast<size_t>(length) + 1, L'\0');
+    const auto copied = SendMessageW(combo, CB_GETLBTEXT, index, reinterpret_cast<LPARAM>(label.data()));
+    if (copied == CB_ERR) return {};
+    label.resize(static_cast<size_t>(copied));
+    return label;
+}
+
 // Shows the stored shortcut in the list. A custom value that is not one of the ready
 // choices is added so it stays visible and selectable.
 void select_hotkey_choice(const std::wstring& value) {
     if(!g_state || !g_state->hotkey_combo)return;
     const HWND combo=g_state->hotkey_combo;
     if(value.empty()){SendMessageW(combo,CB_SETCURSEL,static_cast<WPARAM>(-1),0);return;}
-    const auto label_at=[&](LRESULT index) {
-        const auto length=SendMessageW(combo,CB_GETLBTEXTLEN,index,0);
-        if(length<0 || length>32768)return std::wstring{};
-        std::wstring label(static_cast<size_t>(length)+1,L'\0');
-        if(SendMessageW(combo,CB_GETLBTEXT,index,reinterpret_cast<LPARAM>(label.data()))==CB_ERR)return std::wstring{};
-        label.resize(static_cast<size_t>(length));return label;
-    };
+    const auto label_at = [combo](LRESULT index) { return combo_item_text(combo, index); };
     const auto current=SendMessageW(combo,CB_GETCURSEL,0,0);
     if(current>=0 && label_at(current)==value)return;
     const auto found=SendMessageW(combo,CB_FINDSTRINGEXACT,static_cast<WPARAM>(-1),reinterpret_cast<LPARAM>(value.c_str()));
@@ -4594,10 +4728,8 @@ void apply_hotkey_choice() {
     if (!g_state || !g_state->hotkey_combo) return;
     const LRESULT choice = SendMessageW(g_state->hotkey_combo, CB_GETCURSEL, 0, 0);
     if (choice < 0) return;
-    wchar_t picked[128]{};
-    if (SendMessageW(g_state->hotkey_combo, CB_GETLBTEXT, choice,
-            reinterpret_cast<LPARAM>(picked)) == CB_ERR) return;
-    const std::wstring candidate = picked;
+    const auto candidate = combo_item_text(g_state->hotkey_combo, choice);
+    if (candidate.empty()) { select_hotkey_choice(g_state->settings.hotkey); return; }
     if (candidate == g_state->settings.hotkey) {
         set_status(L"快捷键未改变", true);
         return;
@@ -4844,6 +4976,7 @@ void show_slot_row_menu(int slot) {
 }
 
 void show_result_menu(HWND hwnd, LPARAM location) {
+    if (recent_visible()) return;
     ModalGuard modal;
     POINT point{GET_X_LPARAM(location), GET_Y_LPARAM(location)};
     if (point.x == -1 && point.y == -1) {
@@ -4901,57 +5034,45 @@ void show_result_menu(HWND hwnd, LPARAM location) {
     // Each list-changing command already publishes once and sets actionable feedback.
 }
 
-void adjust_console_height(bool settings_transition) {
+// Derive the height, hit targets and child layout from the same visible view.
+// Use the published list style, not a query which may still be in EN_CHANGE.
+struct ConsoleBody {
+    const bool settings = g_state->settings_visible;
+    const bool home = !settings && (!g_state->window || !g_state->results ||
+        (GetWindowLongPtrW(g_state->results, GWL_STYLE) & LBS_MULTICOLUMN) != 0);
+    const bool tray = !settings && !home && g_state->drop_tray_visible;
+    const bool second = (home || tray) && g_state->settings.show_slot_row;
+    const int styles = home ? kLayerStyleRowHeight : 0;
+    const int secondary = second ? kSlotRowHeight : 0;
+    const int primary = tray ? kSlotRowHeight : 0;
+
+    int height(int rows) const {
+        const int list = home ? kShortcutHeight : std::clamp(rows, 1, 9) * kResultHeight;
+        return 56 + (settings ? SettingsGrid::extent : list + styles + secondary + primary) + kFooterHeight;
+    }
+};
+
+void adjust_console_height() {
     if (!g_state || !g_state->search || !g_state->results) return;
     const HWND hwnd = GetParent(g_state->search);
     const DWORD style = GetWindowLongW(hwnd, GWL_STYLE);
     const LRESULT count = SendMessageW(g_state->results, LB_GETCOUNT, 0, 0);
-    // The settings page hides the list, so it must not reserve result-row height.
-    const bool home = !g_state->settings_visible && shortcut_list_mode();
-    const int rows = g_state->settings_visible ? 0
-        : home ? 1
-        : static_cast<int>((std::max)(static_cast<LRESULT>(1),
-            (std::min)(count, static_cast<LRESULT>(8))));
     RECT client{}; GetClientRect(hwnd, &client);
-    const double scale = GetDpiForWindow(hwnd) / 96.0;
-    // Height budget: toolbar, list (or shortcut strip), style row, favourites strip,
-    // status line, then whatever the settings page adds. While the settings page is
-    // open the list and both strips are hidden, so none of them may reserve space.
-    const int list_part = g_state->settings_visible ? 0
-        : home ? kShortcutHeight : rows * kResultHeight;
-    const int style_part = g_state->settings_visible ? 0 : kLayerStyleRowHeight;
-    const int favourites_part = (!g_state->settings_visible && g_state->settings.show_slot_row)
-        ? kSlotRowHeight : 0;
-    // The first strip is always on screen while searching, so its row is always reserved.
-    const int first_strip_part =
-        (g_state->settings_visible || home) ? 0 : kSlotStripRowHeight;
-    RECT desired{0, 0, client.right, static_cast<LONG>((56 + list_part + style_part +
-        favourites_part + first_strip_part + 22 + g_state->settings_extent)*scale)};
+    const int height_dip = ConsoleBody{}.height(static_cast<int>(count));
+    RECT desired{0, 0, client.right, MulDiv(height_dip, GetDpiForWindow(hwnd), 96)};
     AdjustWindowRectEx(&desired, style, FALSE, GetWindowLongW(hwnd, GWL_EXSTYLE));
     int height = desired.bottom - desired.top;
     RECT current{}; GetWindowRect(hwnd, &current);
-    if (!settings_transition && current.bottom - current.top == height) return;
+    if (current.bottom - current.top == height) return;
     MONITORINFO monitor{sizeof(monitor)};
     GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &monitor);
-    // Never grow past the work area. On a 1366x768 laptop at 150 % the results, style row
-    // and strip together exceed the screen, and the window used to be positioned so that
-    // its own status line sat below the taskbar - the palette looked cut off.
+    // Keep the footer reachable even when dropping a result on a short display.
     const int work_height = monitor.rcWork.bottom - monitor.rcWork.top;
     if (work_height > 0 && height > work_height) height = work_height;
     if (current.bottom - current.top != height) {
         const int top = (std::max)(monitor.rcWork.top, (std::min)(current.top, monitor.rcWork.bottom - height));
-        // Preserve the stationary toolbar while swapping whole pages. Keep the
-        // existing copy-free path for ordinary search result height adjustments.
-        const UINT flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW |
-            (settings_transition ? 0u : SWP_NOCOPYBITS);
-        SetWindowPos(hwnd, nullptr, current.left, top, current.right - current.left, height, flags);
-    }
-    if (settings_transition) {
-        // A compositor/host resize can still invalidate a stationary toolbar.
-        // Its native children own their pixels; a parent-only invalidation is not
-        // enough. Queue them after resize without forcing a synchronous paint.
-        for (HWND child : {g_state->search, g_state->filter, g_state->capture, g_state->preferences})
-            if (IsWindowVisible(child)) InvalidateRect(child, nullptr, FALSE);
+        SetWindowPos(hwnd, nullptr, current.left, top, current.right - current.left, height,
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW | SWP_NOCOPYBITS);
     }
 }
 
@@ -4979,10 +5100,6 @@ void fit_combo_face_height(HWND combo, int target_height) {
 namespace combo_surface { HWND window(HWND combo);void close(HWND popup,bool commit,bool notifications); }
 // Share the exact layout width during creation: native ComboBox resizes its
 // owned ComboLBox on every WM_SIZE even when the popup is not visible.
-int settings_field_width(int width) {
-    return (std::max)(1, width - 16 - 2 * 12 - (width < 440 ? 96 : 112) - 8);
-}
-
 // Use the same rounding on initial creation and later reflows. Creating the
 // eighteen home buttons at 0x0 would otherwise trigger a second native resize.
 RECT control_bounds(double scale, int x, int y, int w, int h) {
@@ -4991,18 +5108,31 @@ RECT control_bounds(double scale, int x, int y, int w, int h) {
                        top + static_cast<int>((std::max)(1, h) * scale)};
 }
 
+// A multi-column LISTBOX has one integer stride, even at fractional DPI.
+// Centre its remainder once and use the same pixel boundaries for all rows.
+struct StripGrid {
+    int left, stride;
+    StripGrid(double scale, int inner) {
+        const int width = static_cast<int>(inner * scale);
+        stride = (std::max)(1, width / 9);
+        left = static_cast<int>(8 * scale) + (std::max)(0, width - stride * 9) / 2;
+    }
+    RECT list(RECT bounds) const {
+        bounds.left = left; bounds.right = left + stride * 9;
+        return bounds;
+    }
+};
+
 RECT strip_cell(double scale, int inner, size_t index, int row_top, bool style) {
-    const int left = 8 + static_cast<int>(index) * inner / 9;
-    const int right = 8 + static_cast<int>(index + 1) * inner / 9;
-    return style ? control_bounds(scale, left, row_top + 4, right - left - 3, 28)
-                 : control_bounds(scale, left, row_top + 2, right - left, kShortcutHeight);
+    const StripGrid grid(scale, inner);
+    const int x = grid.left + static_cast<int>(index) * grid.stride;
+    const int inset = style ? static_cast<int>(std::lround(xfx::kUiCellInset * scale)) : 0;
+    auto cell = control_bounds(scale, 0, row_top + (style ? 4 : 2), 1, style ? 28 : kShortcutHeight);
+    cell.left = x + inset; cell.right = (std::max<LONG>)(cell.left + 1, x + grid.stride - inset);
+    return cell;
 }
 
 void layout_controls(HWND hwnd) {
-    // Covers direct model/filter/replacement relayouts as well as EN_CHANGE.
-    // ensure catches allocation failures itself: this function is also reached
-    // from SearchRedrawGuard's destructor and must not gain a throwing initializer.
-    if(!g_state->settings_visible && !shortcut_list_mode()) (void)ensure_primary_slot_controls(hwnd);
 #ifdef XFX_CONSOLE_TEST
     TestPhase profile_phase("layout");
     TestCpuPhase cpu_phase("layout");
@@ -5032,7 +5162,7 @@ void layout_controls(HWND hwnd) {
         auto& value=pending(child);value.bounds=desired;value.moving=true;
         value.resizing = (current.right-current.left != desired.right-desired.left ||
                           current.bottom-current.top != desired.bottom-desired.top);
-        if(child==g_state->light_theme || child==g_state->ime_mode_combo ||
+        if(child==g_state->light_theme || child==g_state->ime_mode_combo || child==g_state->hotkey_combo || child==g_state->outside_combo ||
            child==g_state->slot_row_key || child==g_state->result_digit_key)
             combo_heights.push_back({child,desired.bottom-desired.top});
     };
@@ -5044,49 +5174,43 @@ void layout_controls(HWND hwnd) {
         if (((GetWindowLongPtrW(child, GWL_STYLE) & WS_VISIBLE) != 0) == visible) return;
         if(!visible) {
             if(const HWND popup=combo_surface::window(child))combo_surface::close(popup,false,true);
-            if(GetFocus()==child && IsWindowVisible(g_state->search))SetFocus(g_state->search);
+            if (GetFocus() == child) SetFocus(g_state->preferences);
         }
         pending(child).visible = visible;
     };
     const auto toolbar_bounds=toolbar_layout(hwnd);
-    g_state->search_surface_bounds=toolbar_bounds.search_surface;
-    place(g_state->search, toolbar_bounds.search_edit);
-    // Keep the native EDIT above the parent-painted rounded surface. AE can
-    // restore child z-order during a timeline-panel resize, which otherwise
-    // leaves only the surface and makes the top search field look clipped.
-    if(IsWindow(g_state->search) && GetTopWindow(hwnd)!=g_state->search)
-        SetWindowPos(g_state->search,HWND_TOP,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);
-    place(g_state->filter, toolbar_bounds.filter);
-    // The rounded search surface belongs to the parent, while the EDIT child
-    // owns the text. Repaint both after a layout move so the old child bounds
-    // cannot leave a stale background over the surface.
-    if(IsWindow(g_state->search) && !g_state->redraw_transaction) {
-        InvalidateRect(hwnd,&toolbar_bounds.search_surface,FALSE);
-        InvalidateRect(g_state->search,nullptr,FALSE);
+    const ConsoleBody body;
+    for (HWND child : {g_state->search, g_state->filter, g_state->capture}) show(child, !body.settings);
+    if (body.settings) {
+        move(g_state->preferences, width - 66, 8, 58, 34);
+    } else {
+        g_state->search_surface_bounds = toolbar_bounds.search_surface;
+        place(g_state->search, toolbar_bounds.search_edit);
+        // Host layout changes can otherwise leave the EDIT under its parent-painted face.
+        if (IsWindow(g_state->search) && GetTopWindow(hwnd) != g_state->search)
+            SetWindowPos(g_state->search, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        place(g_state->filter, toolbar_bounds.filter);
+        place(g_state->capture, toolbar_bounds.buttons[0]);
+        place(g_state->preferences, toolbar_bounds.buttons[1]);
+        if (IsWindow(g_state->search) && !g_state->redraw_transaction) {
+            InvalidateRect(hwnd, &toolbar_bounds.search_surface, FALSE);
+            InvalidateRect(g_state->search, nullptr, FALSE);
+        }
     }
-    place(g_state->github_button, toolbar_bounds.buttons[0]);
-    place(g_state->capture, toolbar_bounds.buttons[1]);
-    place(g_state->preferences, toolbar_bounds.buttons[2]);
-    const int footer = g_state->settings_visible ? 56
-                                                 : height - 22 - g_state->settings_extent;
-    const int styles_top = footer - kLayerStyleRowHeight;
-    // First strip = bare 1–9. Second strip = configured modifier + digit.
-    const bool first_strip = !g_state->settings_visible && !shortcut_list_mode();
-    const bool favourites_row = g_state->settings.show_slot_row && !g_state->settings_visible;
-    const int slot_row_height = favourites_row ? kSlotRowHeight : 0;
-    const int first_strip_height = first_strip ? kSlotStripRowHeight : 0;
-    const int slot_row_top = styles_top - slot_row_height;
-    const int first_strip_top = slot_row_top - first_strip_height;
+    const int footer = body.settings ? 56 : height - kFooterHeight;
+    const int styles_top = footer - body.styles;
+    const int slot_row_top = styles_top - body.secondary;
+    const int first_strip_top = slot_row_top - body.primary;
     if (g_state->settings_visible) {
         // The settings page is its own surface. Leaving the result list visible above it
         // makes the page look like a leftover panel stacked under a search UI.
         show(g_state->results,false);
     } else {
         show(g_state->results,true);
-        move(g_state->results, margin, 56, inner,
-             (std::max)(kResultHeight, first_strip_top - 56));
+        const auto bounds = control_bounds(scale, margin, 56, inner, (std::max)(kResultHeight, first_strip_top - 56));
+        place(g_state->results, body.home ? StripGrid(scale, inner).list(bounds) : bounds);
     }
-    if (first_strip) {
+    if (body.tray) {
         for (size_t index = 0; index < g_state->slot_buttons.size(); ++index) {
             place(g_state->slot_buttons[index], strip_cell(scale, inner, index, first_strip_top, false));
             show(g_state->slot_buttons[index],true);
@@ -5094,7 +5218,7 @@ void layout_controls(HWND hwnd) {
     } else {
         for (HWND button : g_state->slot_buttons) show(button,false);
     }
-    if (favourites_row) {
+    if (body.second) {
         for (size_t index = 0; index < g_state->slot_row_buttons.size(); ++index) {
             place(g_state->slot_row_buttons[index], strip_cell(scale, inner, index, slot_row_top, false));
             show(g_state->slot_row_buttons[index],true);
@@ -5102,103 +5226,24 @@ void layout_controls(HWND hwnd) {
     } else {
         for (HWND button : g_state->slot_row_buttons) show(button,false);
     }
-    // Separate always-visible row below the shortcut/results area. Preserve
-    // numeric 1-9 bindings and search results; compact labels have full tips.
-    // The strip is hidden while the settings page is open: it belongs to the search
-    // panel, and leaving it there makes the settings grid look like it has leftovers.
-    const bool show_style_strip = !g_state->settings_visible;
     for (size_t index = 0; index < g_state->layer_style_buttons.size(); ++index) {
-        if (show_style_strip) place(g_state->layer_style_buttons[index], strip_cell(scale, inner, index, styles_top, true));
-        show(g_state->layer_style_buttons[index],show_style_strip);
+        if (body.home) place(g_state->layer_style_buttons[index], strip_cell(scale, inner, index, styles_top, true));
+        show(g_state->layer_style_buttons[index],body.home);
     }
-    const bool narrow = width < 440;
-    const auto setting = [&](HWND child, int x, int y, int w, int h, int visual_height = 0) {
-        const bool should_show=g_state->settings_visible && g_state->settings_extent>=y+(visual_height?visual_height:h);
-        if(should_show)move(child,x,footer+y,w,h);
-        show(child,should_show);
-    };
-    // Settings page. One label column, one control column, and every row filled
-    // edge to edge - the gaps in the previous version were what read as "empty".
-    const int row_h = 28;
-    const int row_gap = 8;
-    const int pad = 12;
-    const int gutter = inner - pad * 2;          // usable width
-    const int label_w = narrow ? 96 : 112;        // caption column
-    const int control_x = pad + label_w + 8;      // control column starts here
-    const int control_w = settings_field_width(width);
-    const int gap = 8;
-    int cursor = 10;
-    const auto next_row = [&](int height) {
-        const int top = cursor;
-        cursor += height + row_gap;
-        return top;
-    };
+    layout_settings(width, height - 56 - kFooterHeight, move, show);
 
-    // 1) Library: caption + two buttons + the live count filling the rest of the row.
-    int y = next_row(row_h);
-    setting(g_state->library_caption, pad, y, label_w, row_h);
-    setting(g_state->refresh, control_x, y, 84, row_h);
-    setting(g_state->dictionary, control_x + 92, y, 84, row_h);
-    setting(g_state->count, control_x + 184, y + 4,
-            (std::max)(0, gutter - (control_x - pad) - 184), 20);
-
-    // 2) Global summon shortcut: a full-width list of ready combinations.
-    y = next_row(row_h);
-    setting(g_state->hotkey_label, pad, y, label_w, row_h);
-    setting(g_state->hotkey_combo, control_x, y, control_w, row_h, 24);
-
-    // 3-4) Appearance: two full-width dropdowns, one per row.
-    y = next_row(row_h);
-    setting(g_state->slot_row_caption, pad, y, label_w, row_h);
-    setting(g_state->slot_row_key, control_x, y, control_w, row_h, 24);
-
-    // The note that explains what the two shortcut rows do. It was created but never
-    // positioned, so it stayed a zero-sized window at the origin and the page explained
-    // nothing about the shortcut rows.
-    y = next_row(16);
-    setting(g_state->slot_row_hint, control_x, y, control_w, 16);
-
-    y = next_row(row_h);
-    setting(g_state->result_digit_caption, pad, y, label_w, row_h);
-    setting(g_state->result_digit_key, control_x, y, control_w, row_h, 24);
-
-    y = next_row(16);
-    setting(g_state->result_digit_hint, control_x, y, control_w, 16);
-
-    y = next_row(row_h);
-    setting(g_state->ime_caption, pad, y, label_w, row_h);
-    setting(g_state->ime_mode_combo, control_x, y, control_w, row_h, 24);
-
-    y = next_row(row_h);
-    setting(g_state->theme_caption, pad, y, label_w, row_h);
-    setting(g_state->light_theme, control_x, y, control_w, row_h, 24);
-
-    // 5) Actions: four equal buttons spanning the full width.
-    const int action_w = (std::max)(60, (gutter - gap * 3) / 4);
-    y = next_row(row_h);
-    setting(g_state->import_settings, pad, y, action_w, row_h);
-    setting(g_state->export_settings, pad + action_w + gap, y, action_w, row_h);
-    setting(g_state->export_log_button, pad + (action_w + gap) * 2, y, action_w, row_h);
-    // The update button belongs to this row only while the settings page is open. On the
-    // home screen it lives in the footer and only when an update is waiting; otherwise it
-    // must be hidden, or it stays painted where the settings row used to be.
-    const bool update_in_footer = g_state->update_available;
+    const int inset = body.settings ? SettingsGrid::pad : margin;
+    int status_right = width - inset;
+    constexpr int version_width = 50;
+    const int center = height - kFooterHeight / 2;
+    show(g_state->version_label, g_state->settings_visible);
     if (g_state->settings_visible) {
-        setting(g_state->update_button, pad + (action_w + gap) * 3, y,
-                (std::max)(60, gutter - (action_w + gap) * 3), row_h);
-        // The updater owns the label and enabled state. Layout owns geometry only.
-    } else if (update_in_footer) {
-        move(g_state->update_button, inner - 132, height - 22, 124, 20);
-        show(g_state->update_button,true);
-    } else if (IsWindow(g_state->update_button)) {
-        show(g_state->update_button,false);
+        move(g_state->version_label, status_right - version_width, center - 9, version_width, 18);
+        status_right -= version_width + 6;
     }
-    const int update_width = update_in_footer && !g_state->settings_visible ? 132 : 0;
-    const int version_width = 54; // move() scales logical units once
-    const int undo_width=IsWindowVisible(g_state->undo_slot_button)?52:0;
-    move(g_state->status,8,height-20,(std::max)(20,inner-update_width-version_width-undo_width),18);
-    move(g_state->undo_slot_button,inner+8-version_width-update_width-52,height-22,48,20);
-    move(g_state->version_label,inner+8-version_width,height-20,version_width,18);
+    move(g_state->undo_slot_button, status_right - 48, center - 10, 48, 20);
+    if (IsWindowVisible(g_state->undo_slot_button)) status_right -= 54;
+    move(g_state->status, inset, center - 9, (std::max)(20, status_right - inset), 18);
     const auto apply=[&](const Placement& value,HDWP batch)->HDWP {
         UINT flags=SWP_NOACTIVATE|SWP_NOZORDER|SWP_NOOWNERZORDER|SWP_NOREDRAW;
         if (!value.moving) flags |= SWP_NOMOVE;
@@ -5218,70 +5263,37 @@ void layout_controls(HWND hwnd) {
     for(const auto& value:placements)if(value.child==g_state->results && value.moving)
         RedrawWindow(value.child,nullptr,nullptr,RDW_INVALIDATE|RDW_FRAME|RDW_NOERASE);
     for(const auto& [combo,target]:combo_heights)fit_combo_face_height(combo,target);
-    fit_combo_face_height(g_state->filter,toolbar_bounds.filter.bottom-toolbar_bounds.filter.top);
+    if (!body.settings) fit_combo_face_height(g_state->filter,toolbar_bounds.filter.bottom-toolbar_bounds.filter.top);
     // NOREDRAW batching suppressed native child repaint. Invalidate the children
     // whose geometry/visibility actually changed, not the unchanged toolbar/filter.
     for(const auto& value:placements)
         if(value.moving || value.visible.value_or(false))InvalidateRect(value.child,nullptr,FALSE);
     if(!placements.empty() && !g_state->redraw_transaction)
         RedrawWindow(hwnd,nullptr,nullptr,RDW_INVALIDATE|RDW_NOERASE|RDW_NOCHILDREN);
-    const auto row_height=static_cast<LPARAM>((shortcut_list_mode()?kShortcutHeight:kResultHeight)*scale);
+    g_state->last_layout_size={rect.right-rect.left,rect.bottom-rect.top};
+    if (body.settings) return; // keep the hidden list viewport and selection untouched
+    const auto row_height=static_cast<LPARAM>((body.home?kShortcutHeight:kResultHeight)*scale);
     if(SendMessageW(g_state->results,LB_GETITEMHEIGHT,0,0)!=row_height)
         SendMessageW(g_state->results,LB_SETITEMHEIGHT,0,row_height);
-    if(shortcut_list_mode()) {
-        const auto column=static_cast<INT_PTR>(inner*scale/9);
+    if(body.home) {
+        const auto column=static_cast<INT_PTR>(StripGrid(scale, inner).stride);
         if(reinterpret_cast<INT_PTR>(GetPropW(g_state->results,L"XFXColumnWidth"))!=column) {
             SendMessageW(g_state->results,LB_SETCOLUMNWIDTH,static_cast<WPARAM>(column),0);
             SetPropW(g_state->results,L"XFXColumnWidth",reinterpret_cast<HANDLE>(column));
         }
     }
-    g_state->last_layout_size={rect.right-rect.left,rect.bottom-rect.top};
 }
 
 void draw_toolbar_icon(HDC dc,const RECT& rect,int id) {
-    Gdiplus::Graphics g(dc);g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
-    const float scale=(rect.right-rect.left)/34.0f;
-    g.TranslateTransform((rect.left+rect.right)*.5f,(rect.top+rect.bottom)*.5f);g.ScaleTransform(scale,scale);
+    using xfx::icons::Tool;
     const HWND button=GetDlgItem(g_state->window,id);
     const bool disabled=!IsWindowEnabled(button),selected=id==kPreferencesId && g_state->settings_visible;
     const auto found=g_state->button_hovers.find(button);
     const bool hovered=found!=g_state->button_hovers.end() && found->second.hovered;
     const auto ink=disabled?colors().disabled:selected?colors().selected_text:hovered?colors().text:colors().icon;
-    Gdiplus::Pen pen(vector_color(ink),1.7f);
-    pen.SetStartCap(Gdiplus::LineCapRound);pen.SetEndCap(Gdiplus::LineCapRound);pen.SetLineJoin(Gdiplus::LineJoinRound);
-    const auto rounded=[&](float x,float y,float w,float h,float radius) {
-        Gdiplus::GraphicsPath path;
-        path.AddArc(x,y,radius*2,radius*2,180,90);
-        path.AddArc(x+w-radius*2,y,radius*2,radius*2,270,90);
-        path.AddArc(x+w-radius*2,y+h-radius*2,radius*2,radius*2,0,90);
-        path.AddArc(x,y+h-radius*2,radius*2,radius*2,90,90);path.CloseFigure();g.DrawPath(&pen,&path);
-    };
-    if(id==kGitHubId) {
-        // Octocat silhouette: a round body, two pronounced ears and the little tail. It is
-        // filled rather than stroked so it still reads as the GitHub mark at 18px next to
-        // the outlined camera and gear.
-        Gdiplus::SolidBrush mark(vector_color(ink));
-        g.FillEllipse(&mark,-7.6f,-6.2f,15.2f,14.4f);
-        Gdiplus::PointF ears[3];
-        ears[0]={-7.4f,-4.6f}; ears[1]={-6.2f,-10.4f}; ears[2]={-2.4f,-7.0f};
-        g.FillPolygon(&mark,ears,3);
-        ears[0]={7.4f,-4.6f}; ears[1]={6.2f,-10.4f}; ears[2]={2.4f,-7.0f};
-        g.FillPolygon(&mark,ears,3);
-        Gdiplus::Pen tail(vector_color(ink),1.8f);
-        tail.SetStartCap(Gdiplus::LineCapRound);tail.SetEndCap(Gdiplus::LineCapRound);
-        g.DrawLine(&tail,5.0f,0.8f,7.8f,3.4f);
-    } else if(id==kCaptureId) {
-        rounded(-8,-4,16,12,2);
-        g.DrawLine(&pen,-4.0f,-4.0f,-3.0f,-7.0f);g.DrawLine(&pen,-3.0f,-7.0f,3.0f,-7.0f);g.DrawLine(&pen,3.0f,-7.0f,4.0f,-4.0f);
-        g.DrawEllipse(&pen,-3.0f,-1.0f,6.0f,6.0f);
-    } else if(id==kPreferencesId) {
-        // Same 1.7px rounded stroke as camera/grid/search/result actions.
-        for(int i=0;i<3;++i) {
-            const float y=-6.0f+i*6,x=i==1?3.0f:-3.0f;
-            g.DrawLine(&pen,-8.0f,y,x-2.0f,y);g.DrawLine(&pen,x+2.0f,y,8.0f,y);
-            g.DrawEllipse(&pen,x-2.0f,y-2.0f,4.0f,4.0f);
-        }
-    }
+    const auto kind = id == kGitHubId ? Tool::GitHub :
+                      id == kCaptureId ? Tool::Capture : Tool::Settings;
+    xfx::icons::draw(dc, rect, kind, ink, g_state->ui_dpi);
 }
 
 void create_control(HWND parent, HWND* target, const wchar_t* class_name,
@@ -5289,21 +5301,22 @@ void create_control(HWND parent, HWND* target, const wchar_t* class_name,
     if (id != kFilterId && lstrcmpW(class_name, L"COMBOBOX") == 0) {
         RECT client{}; GetClientRect(parent, &client);
         const auto scale = g_state->ui_dpi / 96.0;
-        bounds = control_bounds(scale, 0, 0, settings_field_width(static_cast<int>(client.right / scale)), 28);
+        bounds = control_bounds(scale, 0, 0, settings_field_width(static_cast<int>(client.right / scale)), SettingsGrid::row);
     }
     *target = CreateWindowExW(0, class_name, text, style, bounds.left, bounds.top,
                               bounds.right - bounds.left, bounds.bottom - bounds.top, parent,
                               reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), nullptr, nullptr);
     set_font(*target);
-    if(id==kStatusId && g_state->status_font) SendMessageW(*target,WM_SETFONT,reinterpret_cast<WPARAM>(g_state->status_font),TRUE);
 }
 struct ComboFaceContent { RECT text{}; float arrow_x=0,arrow_y=0; };
-ComboFaceContent combo_face_content(HDC dc,RECT rect,int dpi,const wchar_t* label) {
+ComboFaceContent combo_face_content(HDC dc,RECT rect,int dpi,const wchar_t* label,bool field = false) {
     const auto px=[dpi](int n){return MulDiv(n,dpi?dpi:96,96);};
-    RECT measured{};DrawTextW(dc,label,-1,&measured,DT_SINGLELINE|DT_CALCRECT|DT_NOPREFIX);
+    if (field) return {{rect.left + px(11), rect.top, rect.right - px(30), rect.bottom},
+        static_cast<float>(rect.right - px(15)), (rect.top + rect.bottom) * .5f};
+    const int measured = panel_label_width(dc, label);
     const int gap=px(5),arrow_width=px(8),inset=px(5);
     const int available=(std::max)(0,static_cast<int>(rect.right-rect.left)-2*inset-gap-arrow_width);
-    const int text_width=(std::min)(static_cast<int>(measured.right),available);
+    const int text_width=(std::min)(measured,available);
     const int group_width=text_width+gap+arrow_width;
     const int left=rect.left+(rect.right-rect.left-group_width)/2;
     return {{left,rect.top,left+text_width,rect.bottom},
@@ -5320,14 +5333,7 @@ void size_combo_popup(HWND combo);
 void draw_combo_face(HWND hwnd,HDC target) {
     RECT rect{};GetClientRect(hwnd,&rect);
     const auto selection = SendMessageW(hwnd, CB_GETCURSEL, 0, 0);
-    std::wstring label;
-    if(selection>=0) {
-        const auto length=SendMessageW(hwnd,CB_GETLBTEXTLEN,selection,0);
-        if(length>=0 && length<=32768) {
-            label.resize(static_cast<size_t>(length)+1);
-            SendMessageW(hwnd,CB_GETLBTEXT,selection,reinterpret_cast<LPARAM>(label.data()));label.resize(static_cast<size_t>(length));
-        }
-    }
+    const auto label = combo_item_text(hwnd, selection);
     const bool stable = IsWindowEnabled(hwnd) && GetFocus() != hwnd;
     if (stable && replay_face(hwnd, target, rect, label)) return;
     BufferedSurface frame(target,rect,hwnd);HDC dc=frame.dc();
@@ -5338,23 +5344,17 @@ void draw_combo_face(HWND hwnd,HDC target) {
     FillRect(dc, &rect, g_state->background_brush);
     RECT face = rect;
     InflateRect(&face, -ui_px(1), -ui_px(1));
-    xfx::paint_round_rect(dc, face, c.input, static_cast<float>(ui_px(5)),
-        GetFocus() == hwnd ? c.accent : c.divider);
-    SelectObject(dc, g_state->font);
-    SetBkMode(dc, TRANSPARENT); SetTextColor(dc, IsWindowEnabled(hwnd) ? c.text : c.disabled);
+    const bool field = hwnd != g_state->filter;
+    const auto fill = field ? c.surface : c.input;
+    xfx::paint_round_rect(dc, face, fill, static_cast<float>(ui_px(5)),
+        GetFocus() == hwnd ? c.accent : (field ? fill : c.divider));
     // Both normal painting and ODS_COMBOBOXEDIT use full-client coordinates.
     // Native rcItem is a clipping boundary, never a second text alignment box.
     const int dpi=GetDpiForWindow(hwnd);
-    auto content=combo_face_content(dc,rect,dpi,label.c_str());
-    DrawTextW(dc,label.c_str(),-1,&content.text,DT_SINGLELINE|DT_LEFT|DT_VCENTER|DT_END_ELLIPSIS|DT_NOPREFIX);
-    {
-        const float scale=(dpi?dpi:96)/96.0f;
-        Gdiplus::Graphics graphics(dc); graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
-        Gdiplus::Pen pen(vector_color(IsWindowEnabled(hwnd)?c.icon:c.disabled),1.5f*scale);
-        const float x=content.arrow_x,y=content.arrow_y;
-        graphics.DrawLine(&pen,x-3*scale,y-scale,x,y+2*scale);
-        graphics.DrawLine(&pen,x,y+2*scale,x+3*scale,y-scale);
-    }
+    auto content=combo_face_content(dc,rect,dpi,label.c_str(), field);
+    panel_label(dc, label.c_str(), content.text, IsWindowEnabled(hwnd) ? c.text : c.disabled);
+    xfx::icons::draw_at(dc, content.arrow_x, content.arrow_y, xfx::icons::Tool::Chevron,
+                        IsWindowEnabled(hwnd) ? c.icon : c.disabled, dpi);
     if (saved) RestoreDC(dc, saved);
     if (saved && stable && frame.buffer) frame.buffer->face.emplace(PaintBuffer::Face{rect, std::move(label)});
 }
@@ -5376,6 +5376,8 @@ LRESULT CALLBACK combo_face_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp, 
     if(message==CB_SETCURSEL && static_cast<INT_PTR>(wp)>=0 &&
        DefSubclassProc(hwnd,CB_GETCURSEL,0,0)==static_cast<LRESULT>(wp))return static_cast<LRESULT>(wp);
     const HWND popup=combo_surface::window(hwnd);
+    if (hwnd == g_state->filter && home_tab_up(message, wp)) return 0;
+    if (hwnd == g_state->filter && (message == WM_KILLFOCUS || message == WM_CANCELMODE)) end_home_tab();
     if(message==CB_GETDROPPEDSTATE)return popup && IsWindowVisible(popup);
     if(message==CB_SHOWDROPDOWN) {
         if(wp)combo_surface::open(hwnd);else if(popup)combo_surface::close(popup,false);
@@ -5390,19 +5392,27 @@ LRESULT CALLBACK combo_face_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp, 
     }
     if(message==WM_LBUTTONUP)return 0;
     if(message==WM_KEYDOWN || message==WM_SYSKEYDOWN) {
+        if (!popup && settings_header_key(hwnd, message, wp, lp)) return 0;
+        if (message == WM_KEYDOWN && wp == VK_TAB && g_state->settings_visible) {
+            if (popup) combo_surface::close(popup, false);
+            if (settings_tab(hwnd, lp)) return 0;
+            return DefSubclassProc(hwnd, message, wp, lp);
+        }
         if(popup) {
             if(message==WM_SYSKEYDOWN && (wp==VK_DOWN || wp==VK_UP)){combo_surface::close(popup,false);return 0;}
             if(combo_surface::key(popup,wp))return 0;if(wp!=VK_TAB)return 0;
         }
         else if (message == WM_KEYDOWN && wp == VK_ESCAPE) { escape_palette(lp); return 0; }
+        else if (hwnd == g_state->filter && (wp >= '1' && wp <= '9') && dispatch_digit_shortcut(wp, lp, message)) return 0;
         else if (message == WM_KEYDOWN && hwnd == g_state->filter && wp == VK_TAB && !(current_modifiers() & ~MOD_SHIFT)) {
+            if (home_tab_down(lp)) return 0;
             if (!(lp & (1L << 30))) cycle_filter();
             if (GetFocus() == hwnd) SetFocus(g_state->search);
             return 0;
         }
-        else if(wp==VK_F4 || wp==VK_SPACE || wp==VK_DOWN || wp==VK_UP) {combo_surface::open(hwnd);return 0;}
+        else if((wp==VK_RETURN && g_state->settings_visible && !(lp & (1L << 30))) || wp==VK_F4 || wp==VK_SPACE || wp==VK_DOWN || wp==VK_UP) {combo_surface::open(hwnd);return 0;}
     }
-    if((message==WM_CHAR || message==WM_SYSCHAR) && (wp==VK_SPACE || wp==VK_RETURN || wp==VK_ESCAPE))return 0;
+    if((message==WM_CHAR || message==WM_SYSCHAR) && (wp==VK_TAB || wp==VK_SPACE || wp==VK_RETURN || wp==VK_ESCAPE))return 0;
     if((message==WM_CHAR || message==WM_SYSCHAR) && popup) {
         if(wp>=32) {
             auto* s=combo_surface::state(popup);
@@ -5596,38 +5606,11 @@ LRESULT CALLBACK combo_popup_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp,
     return DefSubclassProc(hwnd, message, wp, lp);
 }
 
-// Rebuilds both shortcut dropdown labels. A value that would collide with the other
-// group is annotated in place, so the conflict is visible before it is chosen.
-void refresh_shortcut_choice_labels() {
-    if (!g_state || !IsWindow(g_state->slot_row_key) || !IsWindow(g_state->result_digit_key)) return;
-    const auto signature=std::to_wstring(g_state->settings.show_slot_row)+L":"+g_state->settings.slot_row_modifier+
-        L"/"+std::to_wstring(g_state->settings.result_digit_shortcut)+L":"+g_state->settings.result_digit_modifier;
-    if(signature==g_state->shortcut_label_signature)return;
-    const auto fill = [](HWND combo, bool slot_row) {
-        if (!combo) return;
-        const LRESULT previous = SendMessageW(combo, CB_GETCURSEL, 0, 0);
-        SendMessageW(combo, CB_RESETCONTENT, 0, 0);
-        const bool other_enabled = slot_row ? g_state->settings.result_digit_shortcut
-                                            : g_state->settings.show_slot_row;
-        const auto& other_modifier = slot_row ? g_state->settings.result_digit_modifier
-                                              : g_state->settings.slot_row_modifier;
-        for (size_t index = 0; index < kShortcutChoices.size(); ++index) {
-            std::wstring label = kShortcutChoices[index].label;
-            const std::wstring modifier = kShortcutChoices[index].modifier;
-            // "关闭" never conflicts; the two "no modifier" entries only conflict when the
-            // other group also runs without a modifier.
-            const bool conflicts = index > 0 && other_enabled && modifier == other_modifier;
-            if(index==1)label=L"1–9 已保留给第一排（请选择修饰键）";
-            else if (conflicts) label += L"（已被另一组使用）";
-            SendMessageW(combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label.c_str()));
-        }
-        if (previous >= 0) SendMessageW(combo, CB_SETCURSEL, previous, 0);
-    };
-    fill(g_state->slot_row_key, true);
-    fill(g_state->result_digit_key, false);
-    g_state->shortcut_label_signature=signature;
-    InvalidateRect(g_state->slot_row_key, nullptr, FALSE);
-    InvalidateRect(g_state->result_digit_key, nullptr, FALSE);
+// Legacy modifier strings round-trip for older builds but never control a key.
+void sync_digit_options() {
+    const auto& keys = g_state->settings;
+    SendMessageW(g_state->slot_row_key, CB_SETCURSEL, keys.show_slot_row, 0);
+    SendMessageW(g_state->result_digit_key, CB_SETCURSEL, keys.result_digit_shortcut, 0);
 }
 
 void theme_combo_popup(HWND combo) {
@@ -5703,15 +5686,10 @@ LRESULT CALLBACK checkbox_face_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM l
         RECT box{0,top,size,top+size};SetDCBrushColor(dc,checked?c.selected:GetPropW(hwnd,L"XFXCheckHover")?c.button_pressed:c.input);
         FillRect(dc,&box,static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
         SetDCBrushColor(dc,GetFocus()==hwnd?c.accent:c.divider);FrameRect(dc,&box,static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
-        if(checked) {
-            Gdiplus::Graphics graphics(dc);graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
-            Gdiplus::Pen pen(vector_color(enabled?c.selected_text:c.disabled),static_cast<float>(ui_px(2)));
-            graphics.DrawLine(&pen,static_cast<float>(ui_px(3)),static_cast<float>(top+ui_px(6)),static_cast<float>(ui_px(6)),static_cast<float>(top+ui_px(9)));
-            graphics.DrawLine(&pen,static_cast<float>(ui_px(6)),static_cast<float>(top+ui_px(9)),static_cast<float>(ui_px(11)),static_cast<float>(top+ui_px(3)));
-        }
-        const auto old=SelectObject(dc,g_state->font);SetBkMode(dc,TRANSPARENT);SetTextColor(dc,enabled?c.text:c.disabled);
+        if (checked) xfx::icons::draw(dc, box, xfx::icons::Tool::Check,
+                                      enabled ? c.selected_text : c.disabled, g_state->ui_dpi);
         wchar_t label[256]{};GetWindowTextW(hwnd,label,256);RECT text=rect;text.left+=ui_px(19);
-        DrawTextW(dc,label,-1,&text,DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS);SelectObject(dc,old);
+        panel_label(dc, label, text, enabled ? c.text : c.disabled);
         if(message==WM_PAINT)EndPaint(hwnd,&paint);return 0;
     }
     const auto result=DefSubclassProc(hwnd,message,wp,lp);
@@ -5721,27 +5699,36 @@ LRESULT CALLBACK checkbox_face_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM l
 void update_console_fonts(HWND hwnd) {
     g_state->ui_dpi=(std::max)(96u,GetDpiForWindow(hwnd));
     for (auto& [_, buffer] : g_state->paint_buffers) if (buffer) buffer->face.reset();
-    g_state->result_actions.needs_clear = true;
-    for (auto& chip : g_state->slot_chips) chip.needs_clear = true;
-    g_state->result_badge.needs_clear = true;
+    g_state->slot_face.needs_clear = true;
     g_state->measured_search_font=nullptr;g_state->measured_search_height=0;
 #ifdef XFX_CONSOLE_TEST
     TestPhase profile_phase("font-update");
 #endif
-    const int dpi=GetDpiForWindow(hwnd);
-    const auto make=[dpi](int pixels){return CreateFontW(-MulDiv(pixels,dpi,96),0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,
-        OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,xfx::kUiFontFamily);};
-    HFONT font=make(xfx::kUiBodyPixels),slot_font=make(xfx::kUiSlotNumberPixels),status_font=make(xfx::kUiStatusPixels);
-    if(!font || !slot_font || !status_font){if(font)DeleteObject(font);if(slot_font)DeleteObject(slot_font);if(status_font)DeleteObject(status_font);return;}
-    const auto old_font=g_state->font,old_small=g_state->slot_number_font,old_status=g_state->status_font;
-    g_state->font=font;g_state->slot_number_font=slot_font;g_state->status_font=status_font;
-    EnumChildWindows(hwnd,[](HWND child,LPARAM)->BOOL{set_font(child);return TRUE;},0);
-    if(IsWindow(g_state->status))SendMessageW(g_state->status,WM_SETFONT,reinterpret_cast<WPARAM>(g_state->status_important?font:status_font),TRUE);
-    for(HWND combo:{g_state->filter,g_state->light_theme,g_state->ime_mode_combo,
+    const int dpi = g_state->ui_dpi;
+    const auto font = xfx::make_ui_font(xfx::kUiBodyPixels, dpi);
+    const auto caption = xfx::make_ui_font(xfx::kUiCaptionPixels, dpi);
+    const auto shortcut = xfx::make_ui_font(static_cast<int>(std::lround(xfx::kUiShortcutPixels)), dpi);
+    if (!font || !caption || !shortcut) {
+        for (auto f : {font, caption, shortcut}) if (f) DeleteObject(f);
+        if (!g_state->font) throw std::bad_alloc();
+        return;
+    }
+    std::array previous{g_state->font, g_state->caption_font, g_state->shortcut_font};
+    g_state->font = font; g_state->caption_font = caption; g_state->shortcut_font = shortcut;
+    g_state->text.emplace(dpi);
+    const auto apply_font = [](HWND child, LPARAM) -> BOOL { set_font(child); return TRUE; };
+    EnumChildWindows(hwnd, apply_font, 0);
+    // Owned popups are not enumerated as children. Replace every borrowed font
+    // before releasing the old handles on a monitor change.
+    if (IsWindow(g_state->tooltip)) set_font(g_state->tooltip);
+    if (IsWindow(g_state->gallery_window)) EnumChildWindows(g_state->gallery_window, apply_font, 0);
+    for(HWND combo:{g_state->filter,g_state->hotkey_combo,g_state->outside_combo,g_state->light_theme,g_state->ime_mode_combo,
                      g_state->slot_row_key,g_state->result_digit_key})if(IsWindow(combo)){
+        COMBOBOXINFO info{sizeof(info)};
+        if (GetComboBoxInfo(combo, &info) && IsWindow(info.hwndList)) set_font(info.hwndList);
         SendMessageW(combo,CB_SETITEMHEIGHT,0,MulDiv(26,dpi,96));
     }
-    if(old_font)DeleteObject(old_font);if(old_small)DeleteObject(old_small);if(old_status)DeleteObject(old_status);
+    for (auto f : previous) if (f) DeleteObject(f);
 }
 
 bool add_tooltip_for_control(HWND parent, HWND tooltip, HWND control, UINT_PTR id, const wchar_t* text) {
@@ -5759,8 +5746,7 @@ bool add_tooltip_for_control(HWND parent, HWND tooltip, HWND control, UINT_PTR i
 
 
 // The homepage renders all nine primary slots in its real multicolumn LISTBOX.
-// Separate buttons are native, not cached/hidden main windows, and exist only
-// after the first non-home query/filter/replacement layout in this main HWND.
+// Separate buttons are created on the first drag from a vertical result list.
 void reset_primary_slot_controls() {
     g_state->slot_buttons.fill(nullptr);
     g_state->primary_slots_initialized=false;
@@ -5810,7 +5796,7 @@ bool sync_primary_slot_controls(bool register_tooltips) {
             if(IsWindow(g_state->tooltip)) {
                 const UINT_PTR id=700+index;
                 const auto tip=L"第一排快捷槽 "+std::to_wstring(index+1)+L"："+label+
-                    L" · 空槽点击绑定；有内容时单击应用，Shift+单击替换；右键更多";
+                    L" · 松开鼠标绑定，Esc 取消";
                 const auto found=g_state->tooltip_texts.find(id);
                 if(register_tooltips) {
                     if(!add_tooltip_for_control(g_state->window,g_state->tooltip,button,id,tip.c_str())) return false;
@@ -5859,19 +5845,19 @@ bool ensure_primary_slot_controls(HWND hwnd) {
     }
 }
 
-// Only these nineteen controls belong exclusively to settings. Toolbar/footer,
-// filter, second-row slots, layer styles and the main tooltip remain eager on every real open.
-std::array<HWND*,19> settings_control_targets() {
+// Create settings-only controls on first use, not on each search window open.
+std::array<HWND*,25> settings_control_targets() {
     return {{&g_state->refresh,&g_state->dictionary,&g_state->count,&g_state->hotkey_label,
         &g_state->hotkey_combo,&g_state->import_settings,&g_state->export_settings,&g_state->ime_mode_combo,
         &g_state->light_theme,&g_state->export_log_button,&g_state->slot_row_key,&g_state->result_digit_key,
-        &g_state->result_digit_hint,&g_state->slot_row_caption,&g_state->result_digit_caption,&g_state->library_caption,
-        &g_state->ime_caption,&g_state->theme_caption,&g_state->slot_row_hint}};
+        &g_state->manage_tab,&g_state->slot_row_caption,&g_state->result_digit_caption,&g_state->library_caption,
+        &g_state->ime_caption,&g_state->theme_caption,&g_state->general_tab,
+        &g_state->update_button,&g_state->github_button, &g_state->outside_caption, &g_state->outside_combo, &g_state->backup_caption, &g_state->support_caption}};
 }
 void reset_settings_controls() {
     for (auto target : settings_control_targets()) *target=nullptr;
     g_state->settings_initialized=false;
-    g_state->shortcut_label_signature.clear();
+    g_state->management = false;
 }
 void discard_partial_settings_controls(HWND parent) {
     // Delete tooltip registrations before destroying their subclassed target HWNDs.
@@ -5888,7 +5874,7 @@ void discard_partial_settings_controls(HWND parent) {
         release_paint_surface(control);
         if (IsWindow(control)) DestroyWindow(control);
     }
-    for (UINT_PTR id=104;id<=112;++id) g_state->tooltip_texts.erase(id);
+    for (UINT_PTR id=104;id<=116;++id) g_state->tooltip_texts.erase(id);
     reset_settings_controls();
 }
 #ifdef XFX_CONSOLE_TEST
@@ -5900,14 +5886,11 @@ unsigned g_test_settings_ensure_count=0;
 void sync_settings_controls() {
     select_hotkey_choice(g_state->settings.hotkey);
     SendMessageW(g_state->ime_mode_combo,CB_SETCURSEL,static_cast<int>(g_state->settings.ime_mode),0);
-    // First fill MUST precede CB_SETCURSEL: rebuilding labels clears native selection.
-    refresh_shortcut_choice_labels();
-    SendMessageW(g_state->slot_row_key,CB_SETCURSEL,g_state->settings.show_slot_row?
-        modifier_combo_index(g_state->settings.slot_row_modifier):0,0);
-    SendMessageW(g_state->result_digit_key,CB_SETCURSEL,g_state->settings.result_digit_shortcut?
-        modifier_combo_index(g_state->settings.result_digit_modifier):0,0);
+    sync_digit_options();
     SendMessageW(g_state->light_theme,CB_SETCURSEL,static_cast<int>(g_state->settings.theme_mode),0);
+    SendMessageW(g_state->outside_combo, CB_SETCURSEL, outside_choice(g_state->settings), 0);
     update_catalog_count();
+    refresh_update_ui(); // Include checks that finished before the first settings visit.
 }
 bool ensure_settings_controls(HWND hwnd) {
     if (!g_state || hwnd!=g_state->window || !IsWindow(hwnd)) return false;
@@ -5917,8 +5900,6 @@ bool ensure_settings_controls(HWND hwnd) {
     ++g_test_settings_ensure_count;
 #endif
     try {
-        // A fresh pair has no native rows, regardless of any earlier model-only update.
-        g_state->shortcut_label_signature.clear();
         int ordinal=0;
         const auto create=[&](HWND* target,const wchar_t* klass,const wchar_t* text,DWORD style,int id) {
             ++ordinal;
@@ -5929,43 +5910,58 @@ bool ensure_settings_controls(HWND hwnd) {
             if (!*target) throw std::runtime_error("settings control creation failed");
         };
         const DWORD combo_style=WS_CHILD|WS_TABSTOP|CBS_DROPDOWNLIST|CBS_OWNERDRAWFIXED|CBS_HASSTRINGS;
-        create(&g_state->refresh,L"BUTTON",L"刷新索引",WS_CHILD|BS_OWNERDRAW,kRefreshId);
-        create(&g_state->dictionary,L"BUTTON",L"编辑译名",WS_CHILD|BS_OWNERDRAW,kDictionaryId);
+        // Keep each visible field caption and its corresponding control name in sync.
+        constexpr auto panel_key_label = L"面板快捷键";
+        constexpr auto row_layout_label = L"快捷栏布局";
+        constexpr auto search_digits_label = L"数字键用途";
+        constexpr auto ime_switch_label = L"输入法切换";
+        constexpr auto panel_theme_label = L"面板主题";
+        constexpr auto on_switch_label = L"切换窗口时";
+        create(&g_state->refresh,L"BUTTON",L"刷新索引",WS_CHILD|WS_TABSTOP|BS_OWNERDRAW,kRefreshId);
+        create(&g_state->dictionary,L"BUTTON",L"编辑译名",WS_CHILD|WS_TABSTOP|BS_OWNERDRAW,kDictionaryId);
         // sync_settings_controls fills the count once, before the page is visible.
-        create(&g_state->count,L"STATIC",L"",WS_CHILD|SS_RIGHT,kCountId);
-        create(&g_state->hotkey_label,L"STATIC",L"快捷键：",WS_CHILD|SS_CENTERIMAGE,kHotkeyLabelId);
-        create(&g_state->hotkey_combo,L"COMBOBOX",L"唤起快捷键",combo_style,kHotkeyComboId);
+        create(&g_state->count,L"STATIC",L"",WS_CHILD|SS_OWNERDRAW,kCountId);
+        create(&g_state->hotkey_label,L"STATIC",panel_key_label,WS_CHILD|SS_OWNERDRAW,kHotkeyLabelId);
+        create(&g_state->hotkey_combo,L"COMBOBOX",panel_key_label,combo_style,kHotkeyComboId);
         for (const auto* label : kHotkeyChoices) {
             const auto added=SendMessageW(g_state->hotkey_combo,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(label));
             if (added==CB_ERR || added==CB_ERRSPACE) throw std::bad_alloc();
         }
-        create(&g_state->import_settings,L"BUTTON",L"导入",WS_CHILD|BS_OWNERDRAW,kImportId);
-        create(&g_state->export_settings,L"BUTTON",L"导出",WS_CHILD|BS_OWNERDRAW,kExportId);
-        create(&g_state->ime_mode_combo,L"COMBOBOX",L"输入法模式",combo_style,kImeModeId);
-        for (const auto* label : {L"使用时切英文，关闭后恢复（默认）",L"打开中文，关闭英文",
-                                  L"始终英文（开关都用英文）",L"关闭此功能（不改输入法）"}) {
+        create(&g_state->import_settings,L"BUTTON",L"导入配置",WS_CHILD|WS_TABSTOP|BS_OWNERDRAW,kImportId);
+        create(&g_state->export_settings,L"BUTTON",L"导出配置",WS_CHILD|WS_TABSTOP|BS_OWNERDRAW,kExportId);
+        create(&g_state->ime_mode_combo,L"COMBOBOX",ime_switch_label,combo_style,kImeModeId);
+        for (const auto* label : {L"打开用英文，关闭后恢复", L"打开用中文，关闭用英文",
+                                  L"始终用英文", L"不切换输入法"}) {
             const auto added=SendMessageW(g_state->ime_mode_combo,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(label));
             if (added==CB_ERR || added==CB_ERRSPACE) throw std::bad_alloc();
         }
-        create(&g_state->light_theme,L"COMBOBOX",L"界面主题",combo_style,kLightThemeId);
-        for (const auto* label : {L"跟随",L"浅色",L"深色"}) {
+        create(&g_state->light_theme,L"COMBOBOX",panel_theme_label,combo_style,kLightThemeId);
+        for (const auto* label : {L"跟随 AE",L"浅色",L"深色"}) {
             const auto added=SendMessageW(g_state->light_theme,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(label));
             if (added==CB_ERR || added==CB_ERRSPACE) throw std::bad_alloc();
         }
-        create(&g_state->export_log_button,L"BUTTON",L"导出日志",WS_CHILD|BS_OWNERDRAW,kExportLogId);
-        create(&g_state->slot_row_key,L"COMBOBOX",L"快捷栏按键",combo_style,kSlotRowKeyId);
-        create(&g_state->result_digit_key,L"COMBOBOX",L"搜索结果按键",combo_style,kResultDigitKeyId);
-        create(&g_state->result_digit_hint,L"STATIC",L"按结果旁的组合键应用；滚动后按新编号",
-            WS_CHILD|SS_CENTERIMAGE|SS_LEFTNOWORDWRAP,kResultDigitHintId);
-        create(&g_state->slot_row_caption,L"STATIC",L"第二行快捷栏",WS_CHILD|SS_CENTERIMAGE,kSlotRowCaptionId);
-        create(&g_state->result_digit_caption,L"STATIC",L"数字键应用",WS_CHILD|SS_CENTERIMAGE,kResultDigitCaptionId);
-        create(&g_state->library_caption,L"STATIC",L"效果库",WS_CHILD|SS_CENTERIMAGE,kLibraryCaptionId);
-        create(&g_state->ime_caption,L"STATIC",L"输入法",WS_CHILD|SS_CENTERIMAGE,kImeCaptionId);
-        create(&g_state->theme_caption,L"STATIC",L"界面主题",WS_CHILD|SS_CENTERIMAGE,kThemeCaptionId);
-        create(&g_state->slot_row_hint,L"STATIC",L"拖入结果绑定；右键替换、备注或清空",
-            WS_CHILD|SS_CENTERIMAGE|SS_LEFTNOWORDWRAP,kSlotRowHintId);
+        create(&g_state->outside_combo,L"COMBOBOX",on_switch_label,combo_style,kOutsideId);
+        for (const auto* label : {L"自动收起", L"保持打开"}) {
+            const auto added = SendMessageW(g_state->outside_combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label));
+            if (added == CB_ERR || added == CB_ERRSPACE) throw std::bad_alloc();
+        }
+        create(&g_state->export_log_button,L"BUTTON",L"导出日志",WS_CHILD|WS_TABSTOP|BS_OWNERDRAW,kExportLogId);
+        create(&g_state->slot_row_key,L"COMBOBOX",row_layout_label,combo_style,kSlotRowKeyId);
+        create(&g_state->result_digit_key,L"COMBOBOX",search_digits_label,combo_style,kResultDigitKeyId);
+        create(&g_state->manage_tab,L"BUTTON",L"管理与更新",WS_CHILD|WS_TABSTOP|BS_OWNERDRAW,kManageTabId);
+        create(&g_state->slot_row_caption,L"STATIC",row_layout_label,WS_CHILD|SS_OWNERDRAW,kSlotRowCaptionId);
+        create(&g_state->result_digit_caption,L"STATIC",search_digits_label,WS_CHILD|SS_OWNERDRAW,kResultDigitCaptionId);
+        create(&g_state->library_caption,L"STATIC",L"效果库",WS_CHILD|SS_OWNERDRAW,kLibraryCaptionId);
+        create(&g_state->ime_caption,L"STATIC",ime_switch_label,WS_CHILD|SS_OWNERDRAW,kImeCaptionId);
+        create(&g_state->theme_caption,L"STATIC",panel_theme_label,WS_CHILD|SS_OWNERDRAW,kThemeCaptionId);
+        create(&g_state->outside_caption,L"STATIC",on_switch_label,WS_CHILD|SS_OWNERDRAW,kOutsideCaptionId);
+        create(&g_state->backup_caption,L"STATIC",L"个人配置",WS_CHILD|SS_OWNERDRAW,kBackupCaptionId);
+        create(&g_state->support_caption,L"STATIC",L"诊断与更新",WS_CHILD|SS_OWNERDRAW,kSupportCaptionId);
+        create(&g_state->general_tab,L"BUTTON",L"常规",WS_CHILD|WS_TABSTOP|BS_OWNERDRAW,kGeneralTabId);
+        create(&g_state->update_button,L"BUTTON",L"检查更新",WS_CHILD|WS_TABSTOP|BS_OWNERDRAW,kUpdateId);
+        create(&g_state->github_button,L"BUTTON",L"GitHub 发布页",WS_CHILD|WS_TABSTOP|BS_OWNERDRAW,kGitHubId);
         for (HWND combo : {g_state->light_theme,g_state->ime_mode_combo,g_state->slot_row_key,
-                           g_state->result_digit_key,g_state->hotkey_combo}) {
+                           g_state->result_digit_key,g_state->hotkey_combo,g_state->outside_combo}) {
             SetWindowTheme(combo,L"",L"");
             if (!SetWindowSubclass(combo,combo_face_proc,0xB005,0)) throw std::bad_alloc();
             // Fixed-height owner draw already sets this in WM_MEASUREITEM on most versions.
@@ -5977,34 +5973,42 @@ bool ensure_settings_controls(HWND hwnd) {
             // avoiding a second region/position transaction after it becomes visible.
             RECT initial{};
             if(GetWindowRect(combo,&initial) && initial.bottom>initial.top)
-                fit_combo_face_height(combo,static_cast<int>(28.0*g_state->ui_dpi/96.0));
+                fit_combo_face_height(combo,static_cast<int>(SettingsGrid::row*g_state->ui_dpi/96.0));
         }
+        for (const auto label : {L"单排", L"双排"})
+            SendMessageW(g_state->slot_row_key, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label));
+        for (const auto label : {L"在搜索框输入数字", L"按 1–9 应用搜索结果"})
+            SendMessageW(g_state->result_digit_key, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label));
         for (HWND button : {g_state->refresh,g_state->dictionary,g_state->import_settings,
-                            g_state->export_settings,g_state->export_log_button}) {
+                            g_state->export_settings,g_state->export_log_button,g_state->update_button,g_state->github_button,g_state->general_tab,g_state->manage_tab}) {
             if (!SetWindowSubclass(button,button_hover_proc,kButtonHoverSubclassId,0)) throw std::bad_alloc();
             g_state->button_hovers.emplace(button,ButtonHoverState{});
         }
         const HWND tools[]={g_state->refresh,g_state->dictionary,g_state->hotkey_combo,
             g_state->import_settings,g_state->export_settings,g_state->ime_mode_combo,g_state->light_theme,
-            g_state->slot_row_key,g_state->result_digit_key};
-        const wchar_t* tips[]={L"重新扫描效果与预设",L"编辑中文译名",
-            L"唤起面板的快捷键：从列表里选，选完立即生效",L"导入配置",L"导出配置",
-            L"使用期间切换输入法为英文模式",L"界面主题：跟随 AE、浅色或深色；选择会保存",
-            L"第二行快捷栏的按键：从列表里选，或直接右键格子绑定",L"数字键 1-9 应用搜索结果时的修饰键"};
+            g_state->slot_row_key,g_state->result_digit_key,g_state->update_button,g_state->github_button,
+            g_state->outside_combo,g_state->export_log_button};
+        const wchar_t* tips[]={L"重新扫描 AE 效果和预设",L"编辑效果的中文译名",
+            L"选择打开和收起控制台的快捷键", L"预览更改并备份现有配置后导入", L"将当前配置保存为文件",
+            L"选择打开和收起面板时使用的输入法",L"跟随 AE 或固定使用浅色、深色主题",
+            L"切换到单排后，第二排的绑定仍会保留",L"仅影响搜索结果。点搜索框可临时输入数字，小键盘始终用于输入",
+            L"检查更新 · 有新版本时按按钮提示操作",L"在 GitHub 打开项目发布页",
+            L"切换到其他窗口时，自动收起面板或保持打开",L"导出本地诊断报告，不会自动发送"};
         static_assert(std::size(tools)==std::size(tips),"every settings tool needs one tip");
         for (size_t index=0;index<std::size(tools) && g_state->tooltip;++index)
             if (!add_tooltip_for_control(hwnd,g_state->tooltip,tools[index],104+index,tips[index])) throw std::bad_alloc();
         sync_settings_controls();
 #ifdef XFX_CONSOLE_TEST
-        // Exercise cleanup after both tooltip registration AND label signature publication.
+        // Exercise cleanup after both tooltip registration and choice population.
         if (g_test_settings_fail_after_tooltips) throw std::bad_alloc();
 #endif
         // Native insert/selection failure must not publish a half-initialized view.
-        if (SendMessageW(g_state->slot_row_key,CB_GETCOUNT,0,0)!=static_cast<LRESULT>(kShortcutChoices.size()) ||
-            SendMessageW(g_state->result_digit_key,CB_GETCOUNT,0,0)!=static_cast<LRESULT>(kShortcutChoices.size()) ||
+        if (SendMessageW(g_state->slot_row_key,CB_GETCOUNT,0,0)!=2 ||
+            SendMessageW(g_state->result_digit_key,CB_GETCOUNT,0,0)!=2 ||
             SendMessageW(g_state->hotkey_combo,CB_GETCURSEL,0,0)==CB_ERR ||
             SendMessageW(g_state->ime_mode_combo,CB_GETCURSEL,0,0)==CB_ERR ||
             SendMessageW(g_state->light_theme,CB_GETCURSEL,0,0)==CB_ERR ||
+            SendMessageW(g_state->outside_combo,CB_GETCURSEL,0,0)==CB_ERR ||
             SendMessageW(g_state->slot_row_key,CB_GETCURSEL,0,0)==CB_ERR ||
             SendMessageW(g_state->result_digit_key,CB_GETCURSEL,0,0)==CB_ERR)
             throw std::runtime_error("settings control initialization failed");
@@ -6034,19 +6038,19 @@ void open_release_page() {
     update_trace("release-page-open ok");
 }
 
-// Only cache the two repeated, text-free shapes. Draw labels, selection and
-// focus live. No cache entries are keyed by user text or by HWND.
-void paint_input_chip(HDC dc, const RECT& bounds, int radius, PaintBuffer& tile) {
+// Only cache the common face. Never reuse a digit, label, insertion mark or focus ring.
+void paint_slot_face(HDC dc, const RECT& bounds, int radius) {
+    auto& tile = g_state->slot_face;
     const int w = bounds.right - bounds.left, h = bounds.bottom - bounds.top;
     if (w <= 0 || h <= 0) return;
-    const bool different = tile.width != w || tile.height != h;
     if (w <= 512 && h <= 128 && tile.ensure(dc, w, h)) {
-        if (tile.needs_clear || different) {
-            // Use exact dimensions, not a high-water bitmap with stale corners.
-            const RECT local{0, 0, w, h};
-            FillRect(tile.memory, &local, g_state->input_brush);
+        // The allocated bitmap can be larger than the last face after a resize.
+        const RECT local{0, 0, w, h};
+        if (tile.needs_clear || !tile.face || !EqualRect(&tile.face->rect, &local)) {
+            FillRect(tile.memory, &local, g_state->background_brush);
             xfx::paint_round_rect(tile.memory, local, colors().surface, static_cast<float>(radius), std::nullopt);
-            tile.needs_clear = different && (tile.width != w || tile.height != h);
+            tile.face = PaintBuffer::Face{local, {}};
+            tile.needs_clear = false;
         }
         if (BitBlt(dc, bounds.left, bounds.top, w, h, tile.memory, 0, 0, SRCCOPY)) return;
     }
@@ -6058,33 +6062,47 @@ void paint_slot_cell(const DRAWITEMSTRUCT& draw, int index, bool secondary, bool
     if (index < 0 || index >= 9 || IsRectEmpty(&draw.rcItem)) return;
     const auto dc = draw.hDC;
     const bool picking = !home && g_state->replacement_slot == (secondary ? index : index + 9);
-    const bool selected = picking || (draw.itemState & ODS_SELECTED) != 0;
+    const bool grid = home || (secondary && shortcut_list_mode());
+    const int cell = index + (secondary ? 9 : 0);
+    const bool recent = grid && recent_visible();
+    const bool selected = picking || (grid ? g_state->home.cursor == cell : (draw.itemState & ODS_SELECTED) != 0);
     const auto hover = g_state->button_hovers.find(draw.hwndItem);
-    const bool hovered = !home && hover != g_state->button_hovers.end() && hover->second.hovered;
+    const bool hovered = home ? g_state->home.text_entry && g_state->result_hover_row == index :
+        hover != g_state->button_hovers.end() && hover->second.hovered;
     const bool drop = !home && g_state->result_drag_target == (secondary ? index : index + 9);
-    if (!home) FillRect(dc, &draw.rcItem, g_state->input_brush);
-    RECT card = draw.rcItem; InflateRect(&card, -2, -2);
-    if (selected || hovered || drop) {
-        xfx::paint_round_rect(dc, card, selected ? colors().selected : hovered ? colors().button : colors().surface,
-            static_cast<float>(ui_px(3)), selected || drop ? std::optional<COLORREF>(colors().accent) : std::nullopt);
-    } else {
-        paint_input_chip(dc, card, ui_px(3), g_state->slot_chips[(card.right - card.left) & 1]);
-    }
-    RECT number = card; number.left += ui_px(3); number.right -= ui_px(3);
-    number.top += ui_px(1); number.bottom = number.top + ui_px(10);
+    if (!home) FillRect(dc, &draw.rcItem, g_state->background_brush);
+    RECT card = draw.rcItem;
+    const int inset = ui_px(xfx::kUiCellInset), radius = ui_px(xfx::kUiCellRadius);
+    InflateRect(&card, -inset, -inset);
     const auto& settings = g_state->settings;
-    const auto caption = secondary ? slot_number_text(index, settings.slot_row_modifier) : std::to_wstring(index + 1);
-    const auto name = secondary ? slot_row_cell_label(index) : slot_cell_label(index);
-    const bool empty = (secondary ? settings.row_slots : settings.slots)[index].empty();
-    SetBkMode(dc, TRANSPARENT);
-    const auto old = SelectObject(dc, g_state->slot_number_font ? g_state->slot_number_font : g_state->font);
-    SetTextColor(dc, selected ? colors().selected_text : colors().success);
-    DrawTextW(dc, caption.c_str(), -1, &number, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
-    SelectObject(dc, g_state->font);
-    RECT label = card; label.left += ui_px(3); label.right -= ui_px(3); label.top += ui_px(10);
-    SetTextColor(dc, selected ? colors().selected_text : empty ? colors().muted : colors().text);
-    DrawTextW(dc, name.c_str(), -1, &label, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
-    SelectObject(dc, old);
+    const bool numbered = (home && !g_state->home.text_entry) || (!secondary && g_state->drop_tray_visible);
+    const auto& key = recent ? g_state->home.recent[cell] : (secondary ? settings.row_slots : settings.slots)[index];
+    const bool empty = key.empty();
+    if (selected || hovered || drop) {
+        xfx::paint_round_rect(dc, card, selected ? colors().selected : hovered ? colors().button_pressed : colors().surface,
+            static_cast<float>(radius), selected || drop ? std::optional<COLORREF>(colors().accent) : std::nullopt);
+    } else {
+        paint_slot_face(dc, card, radius);
+    }
+    if (numbered) {
+        const auto number = xfx::shortcut_corner(card, g_state->ui_dpi);
+        const wchar_t digit[]{static_cast<wchar_t>(L'1' + index), 0};
+        panel_label(dc, digit, number, selected ? colors().selected_text : recent ? colors().accent : colors().success,
+                    DT_CENTER, TextRole::Shortcut);
+    }
+    if (empty) {
+        // Recent history is read-only. Offer binding only on an active editable slot.
+        if (!recent && (selected || hovered || drop)) {
+            xfx::icons::draw(dc, card, xfx::icons::Tool::Add,
+                             selected ? colors().selected_text : colors().icon, g_state->ui_dpi);
+        }
+        return;
+    }
+    const auto name = recent ? compact_slot_cell_label(key, L"") : secondary ? slot_row_cell_label(index) : slot_cell_label(index);
+    RECT label = card;
+    InflateRect(&label, -ui_px(1), 0);
+    if (numbered) label.top += ui_px(12);
+    panel_label(dc, name.c_str(), label, selected ? colors().selected_text : colors().text, DT_CENTER, TextRole::Cell);
 }
 
 LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) {
@@ -6096,8 +6114,29 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpar
     case WM_KEYDOWN:
     case WM_SYSKEYDOWN:
         if (message == WM_KEYDOWN && wparam == VK_ESCAPE) { escape_palette(lparam); return 0; }
-        if (dispatch_digit_shortcut(wparam,lparam,false,message)) return 0;
+        if (message == WM_KEYDOWN && wparam == VK_TAB && home_tab_down(lparam)) return 0;
+        if (message == WM_KEYDOWN && navigate_home(wparam, lparam)) return 0;
+        if (dispatch_digit_shortcut(wparam,lparam,message)) return 0;
         break;
+    case WM_KEYUP: case WM_SYSKEYUP:
+        if (home_tab_up(message, wparam)) return 0;
+        break;
+    case WM_CANCELMODE:
+        end_home_tab();
+        break;
+    case WM_NOTIFY: {
+        auto* header = reinterpret_cast<NMHDR*>(lparam);
+        if (!header || !g_state || header->hwndFrom != g_state->tooltip ||
+            header->code != TTN_GETDISPINFOW || header->idFrom != reinterpret_cast<UINT_PTR>(g_state->status)) break;
+        // Long layer errors can overflow the compact footer. Read the current
+        // message on hover only, never re-measure or copy text per keystroke.
+        auto& text = g_state->status_tooltip;
+        const int size = GetWindowTextLengthW(g_state->status) + 1;
+        text.resize(size);
+        text.resize(GetWindowTextW(g_state->status, text.data(), size));
+        reinterpret_cast<NMTTDISPINFOW*>(lparam)->lpszText = text.data();
+        return 0;
+    }
     case WM_SETCURSOR: {
         POINT point{};GetCursorPos(&point);
 #ifdef XFX_CONSOLE_TEST
@@ -6113,12 +6152,11 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpar
     }
     case WM_NCHITTEST: {
         POINT screen_point{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
-        POINT input_point=screen_point;ScreenToClient(hwnd,&input_point);
-        if(point_in_search_surface(hwnd,input_point))return HTCLIENT;
-        if (point_is_window_edge(hwnd, screen_point)) return HTCAPTION;
         POINT point = screen_point;
         ScreenToClient(hwnd, &point);
-        if (point_is_drag_edge(hwnd, point)) return HTCAPTION;
+        if (point_in_search_surface(hwnd, point)) return HTCLIENT;
+        if (point_is_window_edge(hwnd, screen_point) || point_is_drag_edge(hwnd, point))
+            return point_hits_edge_action(hwnd, point) ? HTCLIENT : HTCAPTION;
         break;
     }
     case WM_APP + 3:
@@ -6137,7 +6175,7 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpar
         if (!g_state->modal_depth) {
             const auto search = toolbar_layout(hwnd).search_surface;
             const POINT point{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
-            if (PtInRect(&search, point)) {
+            if (!g_state->settings_visible && PtInRect(&search, point)) {
                 SetFocus(g_state->search);
                 POINT edit_point=point;MapWindowPoints(hwnd,g_state->search,&edit_point,1);
                 RECT edit{};GetClientRect(g_state->search,&edit);
@@ -6146,9 +6184,7 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpar
                 SendMessageW(g_state->search,WM_LBUTTONDOWN,wparam,MAKELPARAM(edit_point.x,edit_point.y));
                 return 0;
             }
-        }
-        if (!g_state->modal_depth && point_is_drag_edge(hwnd,
-            POINT{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)})) {
+            if (!point_is_drag_edge(hwnd, point) || point_hits_edge_action(hwnd, point)) break;
             g_state->drag_pending = false;
             g_state->drag_active = true;
             SetCapture(hwnd);
@@ -6185,31 +6221,14 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpar
         }
         break;
     case WM_TIMER:
+        if (wparam == kRecentHoldTimer) { start_recent_view(); return 0; }
         if(wparam==kUndoSlotTimer){update_slot_undo_control();return 0;}
         if (wparam == 0xB003) {
             if (g_state->status_expires && GetTickCount64() >= g_state->status_expires) {
-                SetWindowTextW(g_state->status,L"就绪"); g_state->status_expires = 0;g_state->status_important=false;
-                SendMessageW(g_state->status,WM_SETFONT,reinterpret_cast<WPARAM>(g_state->status_font),TRUE);
+                SetWindowTextW(g_state->status, g_state->settings_visible ? settings_help() : L"就绪"); g_state->status_expires = 0;g_state->status_important=false;
+                SendMessageW(g_state->status,WM_SETFONT,reinterpret_cast<WPARAM>(g_state->caption_font),TRUE);
             }
             KillTimer(hwnd,0xB003); return 0;
-        }
-        if (wparam == kSettingsAnimationTimerId) {
-            if (!g_state->settings_animation_active) {
-                KillTimer(hwnd, kSettingsAnimationTimerId);
-                return 0;
-            }
-            const double t = (std::min)(1.0,(GetTickCount64()-g_state->expand_started)/200.0);
-            const double ease = 1-std::pow(1-t,3);
-            g_state->settings_extent = static_cast<int>(g_state->expand_from+(g_state->expand_to-g_state->expand_from)*ease);
-            layout_controls(hwnd);
-            if (t>=1) {
-                g_state->settings_extent = g_state->expand_to;
-                g_state->settings_animation_active = false;
-                if (g_state->expand_to == 0) adjust_console_height();
-                layout_controls(hwnd);
-                KillTimer(hwnd, kSettingsAnimationTimerId);
-            }
-            return 0;
         }
         if (wparam == kResultDragTimerId) {
             handle_drag_poll();
@@ -6252,7 +6271,7 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpar
         const double scale = g_state->ui_dpi / 96.0;
         RECT client{}; GetClientRect(hwnd, &client);
         const int inner = static_cast<int>(client.right / scale) - 16;
-        const int styles_top = static_cast<int>(client.bottom / scale) - 22 - kLayerStyleRowHeight;
+        const int styles_top = static_cast<int>(client.bottom / scale) - kFooterHeight - kLayerStyleRowHeight;
         g_state->layout_pending = true; // even when WM_CREATE started at the final height
         create_control(hwnd, &g_state->search, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, kSearchId, toolbar.search_edit);
         SendMessageW(g_state->search, EM_SETLIMITTEXT, 511, 0); // same bound as GetWindowTextW
@@ -6274,19 +6293,18 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpar
         create_control(hwnd, &g_state->results, L"LISTBOX", L"",
                        WS_CHILD | WS_VISIBLE | LBS_NOTIFY | LBS_OWNERDRAWFIXED |
                        (initial_shortcut_mode ? LBS_MULTICOLUMN | LBS_HASSTRINGS : WS_VSCROLL | LBS_NODATA),
-                       kResultsId, control_bounds(scale, 8, 56, inner, kShortcutHeight));
+                       kResultsId, StripGrid(scale, inner).list(control_bounds(scale, 8, 56, inner, kShortcutHeight)));
 #ifdef XFX_CONSOLE_TEST
         create_stages.next("create-slots-toolbar");
 #endif
         for (size_t index = 0; index < xfx::layer_styles.size(); ++index) {
-            create_control(hwnd, &g_state->layer_style_buttons[index], L"BUTTON", xfx::layer_styles[index].short_label,
+            create_control(hwnd, &g_state->layer_style_buttons[index], L"BUTTON", xfx::layer_styles[index].label,
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, kLayerStyleFirstId + static_cast<int>(index),
                 strip_cell(scale, inner, index, styles_top, true));
         }
         // Primary slots already exist as nine homepage LISTBOX columns. Their
         // separate nine BUTTONs are ensured only when a non-home view needs them.
-        // Second strip: nine user favourites, bound to modifier+1..9. This row is
-        // optional because it consumes vertical space the results list wants.
+        // The optional second row uses clicks and two-dimensional navigation.
         for (size_t index = 0; index < g_state->slot_row_buttons.size(); ++index) {
             create_control(hwnd, &g_state->slot_row_buttons[index], L"BUTTON", L"",
                 WS_CHILD | (g_state->settings.show_slot_row ? WS_VISIBLE : 0) | WS_TABSTOP | BS_OWNERDRAW,
@@ -6294,10 +6312,8 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpar
         }
         // Settings-only HWNDs are intentionally absent on the homepage. The first
         // settings command pays for the entire ensure + sync + first painted frame.
-        create_control(hwnd, &g_state->github_button, L"BUTTON", L"GitHub",
-                       WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, kGitHubId, toolbar.buttons[0]);
-        create_control(hwnd, &g_state->capture, L"BUTTON", L"合成快照", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, kCaptureId, toolbar.buttons[1]);
-        create_control(hwnd, &g_state->preferences, L"BUTTON", L"设置", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, kPreferencesId, toolbar.buttons[2]);
+        create_control(hwnd, &g_state->capture, L"BUTTON", L"合成快照", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, kCaptureId, toolbar.buttons[0]);
+        create_control(hwnd, &g_state->preferences, L"BUTTON", L"设置", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, kPreferencesId, toolbar.buttons[1]);
         SetWindowSubclass(g_state->filter, combo_face_proc, 0xB005, 0);
         if (SendMessageW(g_state->filter, CB_GETITEMHEIGHT, 0, 0) != ui_px(26))
             SendMessageW(g_state->filter, CB_SETITEMHEIGHT, 0, ui_px(26));
@@ -6305,19 +6321,13 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpar
 #ifdef XFX_CONSOLE_TEST
         create_stages.next("create-footer-tooltips");
 #endif
-        create_control(hwnd, &g_state->update_button, L"BUTTON", L"检查更新", WS_CHILD | WS_TABSTOP | BS_OWNERDRAW, kUpdateId);
         create_control(hwnd,&g_state->undo_slot_button,L"BUTTON",L"撤销",WS_CHILD|WS_TABSTOP|BS_OWNERDRAW,kUndoSlotId);
         create_control(hwnd, &g_state->status, L"STATIC", L"正在扫描...",
-                       WS_CHILD | WS_VISIBLE | SS_NOTIFY | SS_CENTERIMAGE | SS_ENDELLIPSIS, kStatusId);
-        // Version is always visible in the bottom-right corner so the user can tell at
-        // a glance which build is running without opening any dialog.
+                       WS_CHILD | WS_VISIBLE | SS_NOTIFY | SS_OWNERDRAW, kStatusId);
+        // The installed version belongs with the update controls, not the search results.
         create_control(hwnd, &g_state->version_label, L"STATIC",
                        (std::wstring(L"v") + utf8_to_wide(kProductVersion)).c_str(),
-                       WS_CHILD | WS_VISIBLE | SS_RIGHT | SS_CENTERIMAGE | SS_NOPREFIX, kVersionLabelId);
-        if (g_state->version_label && g_state->status) {
-            SendMessageW(g_state->version_label, WM_SETFONT,
-                         reinterpret_cast<WPARAM>(g_state->status_font ? g_state->status_font : g_state->font), TRUE);
-        }
+                       WS_CHILD | SS_OWNERDRAW, kVersionLabelId);
         SetWindowSubclass(g_state->status, edge_drag_proc, kEdgeDragSubclassId, 0);
         g_state->tooltip = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr,
             WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX, 0, 0, 0, 0, hwnd, nullptr, GetModuleHandleW(nullptr), nullptr);
@@ -6327,6 +6337,12 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpar
             SendMessageW(g_state->tooltip, TTM_SETMAXTIPWIDTH, 0, 360);
             SendMessageW(g_state->tooltip, TTM_SETDELAYTIME, TTDT_INITIAL, 600);
             SendMessageW(g_state->tooltip, TTM_SETDELAYTIME, TTDT_AUTOPOP, 10000);
+            TOOLINFOW status_tip{TTTOOLINFOW_V1_SIZE};
+            status_tip.uFlags = TTF_IDISHWND | TTF_SUBCLASS;
+            status_tip.hwnd = hwnd;
+            status_tip.uId = reinterpret_cast<UINT_PTR>(g_state->status);
+            status_tip.lpszText = LPSTR_TEXTCALLBACKW;
+            SendMessageW(g_state->tooltip, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&status_tip));
         }
         repaint_theme_windows();
         g_search_proc = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(
@@ -6354,25 +6370,23 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpar
                 g_state->button_hovers.emplace(button, ButtonHoverState{});
             const auto& style = xfx::layer_styles[index];
             const std::wstring tip = L"图层样式 · " + std::wstring(style.label) + L" (" +
-                utf8_to_wide(style.english_name) + L")：添加/启用到所选图层，保留已有参数；Ctrl+Z 撤销";
+                utf8_to_wide(style.english_name) + L")：先在时间线选层，再点击添加或启用；保留已有参数";
             if (g_state->tooltip) add_tooltip_for_control(hwnd, g_state->tooltip, button, 500 + index, tip.c_str());
         }
         // One tip per control, in the same order. These two lists are read positionally,
         // so a single missing entry would silently shift every later tip onto the wrong
         // control - which is exactly what happened when the shortcut capture box was
         // replaced by a dropdown.
-        const HWND tools[] = {g_state->search, g_state->filter, g_state->github_button,
-                              g_state->capture, g_state->preferences};
+        const HWND tools[] = {g_state->search, g_state->filter, g_state->capture, g_state->preferences};
         const wchar_t* tips[] = {
             L"搜索效果、预设：中文、拼音、首字母、英文，也可输入 matchName",
-            L"筛选全部、效果、预设、收藏或最近",
-            L"在 GitHub 打开下载页，手动下载新版安装包",
+            L"Tab 切换筛选，Shift+Tab 返回上一项",
             L"保存当前合成快照",
             L"展开或收起设置"
         };
         static_assert(std::size(tools) == std::size(tips), "every control needs exactly one tip");
         for (size_t index = 0; index < std::size(tools) && g_state->tooltip; ++index)
-            add_tooltip_for_control(hwnd, g_state->tooltip, tools[index], 100 + index, tips[index]);
+            add_tooltip_for_control(hwnd, g_state->tooltip, tools[index], 200 + index, tips[index]);
         for (size_t index = 0; index < g_state->slot_row_buttons.size(); ++index) {
             wchar_t tip[256] = {};
             swprintf_s(tip, L"第二行快捷栏 %zu：拖入结果或点空槽绑定；单击应用，Shift+单击替换",
@@ -6397,17 +6411,9 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpar
         return 0;
     }
     case WM_SIZE: {
-        // 包含窄宽度设置高度调整引发的嵌套WM_SIZE，最外层统一提交一次布局。
+        // Publish the final client geometry once after the surrounding view change.
         SearchRedrawGuard redraw(hwnd);
         if (g_state && g_state->search) {
-            if(g_state->settings_visible && !g_state->settings_animation_active) {
-                RECT client{};GetClientRect(hwnd,&client);
-                const int target=client.right*96/GetDpiForWindow(hwnd)<440?378:kSettingsHeight;
-                g_state->expand_to=target;
-                if(g_state->settings_extent!=target) {
-                    g_state->settings_extent=target;adjust_console_height();
-                }
-            }
             RECT client_size{};GetClientRect(hwnd,&client_size);
             const bool changed_size=client_size.right-client_size.left!=g_state->last_layout_size.cx ||
                 client_size.bottom-client_size.top!=g_state->last_layout_size.cy;
@@ -6437,9 +6443,7 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpar
     case WM_DISPLAYCHANGE:
         // Compatible surfaces cannot be carried over a display-format change.
         g_state->paint_buffers.clear();g_state->idle_paint_buffers.clear();g_state->idle_paint_pixels=0;
-        g_state->result_actions.reset();
-        for (auto& chip : g_state->slot_chips) chip.reset();
-        g_state->result_badge.reset();
+        g_state->slot_face.reset();
         RedrawWindow(hwnd,nullptr,nullptr,RDW_INVALIDATE|RDW_ALLCHILDREN|RDW_NOERASE);
         return 0;
     case WM_DPICHANGED: {
@@ -6454,8 +6458,7 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpar
     case WM_GETMINMAXINFO: {
         auto* info = reinterpret_cast<MINMAXINFO*>(lparam);
         info->ptMinTrackSize.x = MulDiv(360,GetDpiForWindow(hwnd),96);
-        info->ptMinTrackSize.y = MulDiv(114+kLayerStyleRowHeight+g_state->settings_extent+
-        (g_state->settings.show_slot_row ? kSlotRowHeight : 0),GetDpiForWindow(hwnd),96);
+        info->ptMinTrackSize.y = MulDiv(ConsoleBody{}.height(1), GetDpiForWindow(hwnd), 96);
         return 0;
     }
     case WM_MEASUREITEM: {
@@ -6490,6 +6493,7 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpar
     }
     case WM_DRAWITEM: {
         auto local=*reinterpret_cast<DRAWITEMSTRUCT*>(lparam);
+        if (local.CtlType == ODT_STATIC) { paint_panel_caption(local); return TRUE; }
         const bool slot_face=local.CtlType==ODT_BUTTON &&
             ((local.CtlID>=kSlotFirstId && local.CtlID<kSlotFirstId+9) ||
              (local.CtlID>=kSlotRowFirstId && local.CtlID<kSlotRowFirstId+9));
@@ -6500,8 +6504,7 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpar
         if(slot_face)local.hDC=slot_frame.dc();
         auto* draw=&local;
         struct RestoreDrawDc {HDC dc;int saved;~RestoreDrawDc(){if(saved)RestoreDC(dc,saved);}} restore{draw->hDC,SaveDC(draw->hDC)};
-        SelectObject(draw->hDC,g_state->font);
-        if (draw->CtlID == kFilterId || draw->CtlID == kLightThemeId ||
+        if (draw->CtlID == kFilterId || draw->CtlID == kLightThemeId || draw->CtlID == kOutsideId ||
             draw->CtlID == kImeModeId || draw->CtlID == kSlotRowKeyId ||
             draw->CtlID == kResultDigitKeyId || draw->CtlID == kHotkeyComboId) {
             if (draw->itemState & ODS_COMBOBOXEDIT) {
@@ -6520,11 +6523,9 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpar
                 static_cast<float>(ui_px(4)),
                 selected ? std::optional<COLORREF>(colors().accent) : std::nullopt);
             if (draw->itemID != static_cast<UINT>(-1)) {
-                wchar_t label[64]{}; SendMessageW(draw->hwndItem, CB_GETLBTEXT, draw->itemID, reinterpret_cast<LPARAM>(label));
+                const auto label = combo_item_text(draw->hwndItem, draw->itemID);
                 RECT text = item_card; text.left += ui_px(7); text.right -= ui_px(4);
-                SetBkMode(draw->hDC, TRANSPARENT);
-                SetTextColor(draw->hDC, selected ? colors().selected_text : colors().text);
-                DrawTextW(draw->hDC, label, -1, &text, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                panel_label(draw->hDC, label.c_str(), text, selected ? colors().selected_text : colors().text);
             }
             return TRUE;
         }
@@ -6534,10 +6535,9 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpar
             ++g_test_result_draw_count;
 #endif
             const bool selected = (draw->itemState & ODS_SELECTED) != 0;
-            FillRect(draw->hDC, &draw->rcItem, g_state->input_brush);
+            FillRect(draw->hDC, &draw->rcItem, g_state->displayed_home.empty() ? g_state->input_brush : g_state->background_brush);
             if (draw->hwndItem != g_state->results || draw->itemID >= g_state->displayed_results.size()) return TRUE;
             const auto* item = g_state->displayed_results[draw->itemID];
-            SetBkMode(draw->hDC, TRANSPARENT);
             if (!g_state->displayed_home.empty()) {
                 paint_slot_cell(*draw, static_cast<int>(draw->itemID), false, true);
                 return TRUE;
@@ -6551,52 +6551,31 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpar
             }
 
             const auto px=[](int value){return ui_px(value);};
-            RECT icon_rect = draw->rcItem;
-            icon_rect.left += px(8);
-            icon_rect.right = icon_rect.left + px(18);
-            icon_rect.top += px(5);
-            icon_rect.bottom = icon_rect.top + px(18);
-            const bool empty = item && item->item_type == L"empty";
-            const bool preset = item && item->item_type == L"preset";
-            SetDCBrushColor(draw->hDC, empty ? colors().muted : (preset ? colors().preset_badge : colors().effect_badge));
-            FillRect(draw->hDC, &icon_rect, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
-            SetTextColor(draw->hDC, colors().selected_text);
-            DrawTextW(draw->hDC, empty ? L"" : (preset ? L"P" : L"E"), -1, &icon_rect,
-                      DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-
-            SetTextColor(draw->hDC, selected ? colors().selected_text : colors().text);
             RECT primary = draw->rcItem;
-            primary.left += px(34);
-            primary.right -= ui_px(kResultActionWidth) * 3 + px(4);
-            const auto& modifier = g_state->settings.result_digit_modifier;
-            if (g_state->settings.result_digit_shortcut && !modifier.empty() && g_state->replacement_slot < 0 &&
-                !shortcut_groups_conflict(g_state->settings)) {
+            primary.left += px(7);
+            primary.right -= px(kResultActionWidth) * 3 + px(4);
+            // Reserve the number column even for a partial last row. Labels never jump on scroll.
+            const auto column = [&](const wchar_t* label, int width) {
+                RECT field = primary; field.right = field.left + px(width);
+                if (label) panel_label(draw->hDC, label, field, selected ? colors().selected_text : colors().muted,
+                                       DT_CENTER, TextRole::Caption);
+                primary.left += px(width + 6);
+            };
+            if (g_state->settings.result_digit_shortcut && !g_state->home.text_entry && g_state->replacement_slot < 0) {
                 const auto offset = static_cast<LRESULT>(draw->itemID) - SendMessageW(draw->hwndItem, LB_GETTOPINDEX, 0, 0);
                 RECT client{}; GetClientRect(draw->hwndItem, &client);
                 if (offset >= 0 && offset < 9 && draw->rcItem.bottom <= client.bottom) {
-                    const auto chord = modifier + L"+" + std::to_wstring(offset + 1);
-                    const auto previous = SelectObject(draw->hDC, g_state->slot_number_font ? g_state->slot_number_font : g_state->font);
-                    SIZE extent{};
-                    GetTextExtentPoint32W(draw->hDC, chord.c_str(), static_cast<int>(chord.size()), &extent);
-                    RECT badge{primary.left, primary.top + px(4), primary.left + extent.cx + px(8), primary.bottom - px(4)};
-                    if (selected) xfx::paint_round_rect(draw->hDC, badge, colors().selected_text,
-                        static_cast<float>(px(2)), std::nullopt);
-                    else paint_input_chip(draw->hDC, badge, px(2), g_state->result_badge);
-                    SetTextColor(draw->hDC, selected ? colors().selected : colors().text);
-                    DrawTextW(draw->hDC, chord.c_str(), -1, &badge, DT_SINGLELINE | DT_CENTER | DT_VCENTER);
-                    SelectObject(draw->hDC, previous);
-                    SetTextColor(draw->hDC, selected ? colors().selected_text : colors().text);
-                    primary.left = badge.right + px(6);
-                }
+                    const wchar_t digit[]{static_cast<wchar_t>(L'1' + offset), 0};
+                    column(digit, 14);
+                } else column(nullptr, 14);
             }
+            if (g_state->mixed_results) column(item->item_type == L"preset" ? L"预设" : L"效果", 28);
             const auto primary_text = item_display_label(*item);
-            DrawTextW(draw->hDC, primary_text.c_str(), -1, &primary,
-                      DT_SINGLELINE | DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
-            const bool tracked = !g_state->settings.pinned.empty() || !g_state->settings.favorites.empty();
-            const auto key = tracked ? item_key(*item) : std::wstring{};
-            const bool pinned = tracked && contains_key(g_state->settings.pinned, key);
-            const bool favorite = tracked && contains_key(g_state->settings.favorites, key);
+            panel_label(draw->hDC, primary_text.c_str(), primary, selected ? colors().selected_text : colors().text);
+            const auto marks = result_marks(*item);
             const auto draw_action = [&](HDC dc, RECT row, int index, ResultAction action) {
+                const bool active_state = marks.active(action);
+                if (!selected && !active_state) return;
                 RECT action_rect = row;
                 action_rect.left = action_rect.right - ui_px(kResultActionWidth) * (3 - index);
                 action_rect.right = action_rect.left + ui_px(kResultActionWidth);
@@ -6613,57 +6592,15 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpar
                         selected ? colors().selected : colors().button_pressed,
                         static_cast<float>(px(4)), std::nullopt);
                 }
-                const COLORREF icon_color = selected ? colors().selected_text : colors().muted;
-                const bool active_state = (action == ResultAction::Pin && pinned) ||
-                                          (action == ResultAction::Favorite && favorite);
-                Gdiplus::Graphics graphics(dc); graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
-                graphics.TranslateTransform((action_rect.left+action_rect.right)*.5f,(action_rect.top+action_rect.bottom)*.5f);
-                const float scale=ui_px(100)/100.0f;graphics.ScaleTransform(scale,scale);
-                Gdiplus::Pen pen(vector_color(active_state && !selected ? colors().accent:icon_color),1.7f);
-                pen.SetStartCap(Gdiplus::LineCapRound);pen.SetEndCap(Gdiplus::LineCapRound);pen.SetLineJoin(Gdiplus::LineJoinRound);
-                Gdiplus::SolidBrush solid(vector_color(selected ? colors().selected_text : colors().accent));
-                if(action==ResultAction::Pin) {
-                    // Pin: a round head on a needle. Filled once the row is pinned, so the
-                    // cell states what it is, not only what it would do.
-                    if (active_state) graphics.FillEllipse(&solid, -4.6f, -8.0f, 9.2f, 9.2f);
-                    graphics.DrawEllipse(&pen,-4.6f,-8.0f,9.2f,9.2f);
-                    graphics.DrawLine(&pen,0.0f,1.2f,0.0f,8.4f);
-                    graphics.DrawLine(&pen,-3.2f,8.4f,3.2f,8.4f);
-                } else if(action==ResultAction::Favorite) {
-                    Gdiplus::PointF points[10];
-                    for(int n=0;n<10;++n){const float angle=-1.5707963f+n*3.14159265f/5,r=(n%2)?3.5f:8.25f;points[n]={std::cos(angle)*r,std::sin(angle)*r};}
-                    if (active_state) graphics.FillPolygon(&solid, points, 10);
-                    graphics.DrawPolygon(&pen,points,10);
-                } else {
-                    // Add-to-slot: a circled plus, matching the round pin head.
-                    graphics.DrawEllipse(&pen,-7.4f,-7.4f,14.8f,14.8f);
-                    graphics.DrawLine(&pen,-3.6f,0.0f,3.6f,0.0f);
-                    graphics.DrawLine(&pen,0.0f,-3.6f,0.0f,3.6f);
-                }
+                using xfx::icons::Tool;
+                const auto glyph = action == ResultAction::Pin ? Tool::Pin :
+                    action == ResultAction::Favorite ? Tool::Favorite : Tool::Add;
+                const auto ink = selected ? colors().selected_text : active_state ? colors().accent : colors().icon;
+                xfx::icons::draw(dc, action_rect, glyph, ink, g_state->ui_dpi, active_state);
             };
-            const auto draw_actions = [&](HDC dc, RECT row) {
-                draw_action(dc, row, 0, ResultAction::Pin);
-                draw_action(dc, row, 1, ResultAction::Favorite);
-                draw_action(dc, row, 2, ResultAction::Shortcut);
-            };
-            auto& icons = g_state->result_actions;
-            const int w = px(kResultActionWidth) * 3, h = draw->rcItem.bottom - draw->rcItem.top;
-            const bool plain = !selected && !pinned && !favorite &&
-                g_state->result_hover_row != static_cast<int>(draw->itemID);
-            bool copied = false;
-            if (plain && h == px(kResultHeight) && icons.ensure(draw->hDC, w, h)) {
-                if (icons.needs_clear) {
-                    const RECT area{0, 0, w, h};
-                    FillRect(icons.memory, &area, g_state->input_brush);
-                    draw_actions(icons.memory, area);
-                    icons.needs_clear = false;
-                }
-                copied = BitBlt(draw->hDC, draw->rcItem.right - w, draw->rcItem.top, w, h, icons.memory, 0, 0, SRCCOPY);
-            }
-            if (!copied) draw_actions(draw->hDC, draw->rcItem);
-            RECT divider = draw->rcItem; divider.top = divider.bottom - 1;
-            SetDCBrushColor(draw->hDC, selected ? colors().selected : colors().divider);
-            FillRect(draw->hDC, &divider, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+            draw_action(draw->hDC, draw->rcItem, 0, ResultAction::Pin);
+            draw_action(draw->hDC, draw->rcItem, 1, ResultAction::Favorite);
+            draw_action(draw->hDC, draw->rcItem, 2, ResultAction::Shortcut);
             return TRUE;
         }
         if (draw->CtlType == ODT_BUTTON) {
@@ -6675,8 +6612,10 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpar
                 return TRUE;
             }
             const auto paint_button = [](const DRAWITEMSTRUCT& item) {
-                const bool icon = item.CtlID == kCaptureId || item.CtlID == kGitHubId ||
-                    item.CtlID == kPreferencesId;
+                if (g_state->settings_visible && (item.CtlID == kGeneralTabId || item.CtlID == kManageTabId || item.CtlID == kPreferencesId)) {
+                    paint_settings_header(item); return;
+                }
+                const bool icon = item.CtlID == kCaptureId || item.CtlID == kGitHubId || item.CtlID == kPreferencesId;
                 if (!icon) { paint_text_button(item); return; }
                 paint_button_surface(item);
                 draw_toolbar_icon(item.hDC, item.rcItem, item.CtlID);
@@ -6687,7 +6626,7 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpar
             // Never reuse hover, pressed, focus, disabled or animated pixels.
             const auto hover = g_state->button_hovers.find(draw->hwndItem);
             const bool stable = !(draw->itemState & (ODS_SELECTED | ODS_FOCUS | ODS_DISABLED)) &&
-                id != kPreferencesId && hover != g_state->button_hovers.end() &&
+                id != kPreferencesId && id != kUpdateId && id != kGeneralTabId && id != kManageTabId && hover != g_state->button_hovers.end() &&
                 !hover->second.hovered && hover->second.progress == 0 && hover->second.ripples.empty();
             wchar_t text[256]{};
             if (stable) {
@@ -6709,115 +6648,79 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpar
         execute_layer_style(static_cast<size_t>(wparam));
         return 0;
     case WM_COMMAND:
+        if ((LOWORD(wparam) == kGeneralTabId || LOWORD(wparam) == kManageTabId) && HIWORD(wparam) == BN_CLICKED) {
+            if (!g_state->settings_visible || g_state->modal_depth) return 0;
+            const bool manage = LOWORD(wparam) == kManageTabId;
+            if (manage != g_state->management) {
+                g_state->management = manage;
+                if (!g_state->status_important) set_status(settings_help());
+                SetFocus(settings_page_tab());
+                layout_controls(hwnd);
+                InvalidateRect(g_state->general_tab, nullptr, FALSE);
+                InvalidateRect(g_state->manage_tab, nullptr, FALSE);
+            }
+            return 0;
+        }
         if(LOWORD(wparam)==kUndoSlotId && HIWORD(wparam)==BN_CLICKED){undo_slot_edit();return 0;}
         if (LOWORD(wparam) >= kLayerStyleFirstId && LOWORD(wparam) < kLayerStyleFirstId + 9 &&
             HIWORD(wparam) == BN_CLICKED) {
+            if (g_state->settings_visible || !shortcut_list_mode()) return 0;
             // Defer until the button's native notification/paint has unwound.
             PostMessageW(hwnd, WM_APP + 5, LOWORD(wparam) - kLayerStyleFirstId, 0);
             return 0;
         }
         if (LOWORD(wparam) == kCaptureId) {
+            if (g_state->settings_visible) return 0;
             // WM_COMMAND is not an AE callback context, even on its UI thread.
             // Query/render only after the host dispatches a fresh IdleHook.
             queue_native_snapshot();
             return 0;
         }
-        if (LOWORD(wparam) == kGitHubId) {
-            open_release_page();
-            return 0;
+        if (HIWORD(wparam) == CBN_SELCHANGE && (LOWORD(wparam) == kImeModeId ||
+            LOWORD(wparam) == kHotkeyComboId || LOWORD(wparam) == kLightThemeId) &&
+            (!g_state->settings_visible || g_state->management)) return 0;
+        if (LOWORD(wparam) == kRefreshId || LOWORD(wparam) == kDictionaryId || LOWORD(wparam) == kExportLogId ||
+            LOWORD(wparam) == kImportId || LOWORD(wparam) == kExportId) {
+            if (!g_state->settings_visible || !g_state->management || HIWORD(wparam) != BN_CLICKED) return 0;
         }
-        if (LOWORD(wparam) == kUpdateId) {
-            // Update outcomes are informational: report them in the bottom-left status
-            // line instead of a modal dialog the user has to dismiss.
-            (void)perform_update();
+        if (LOWORD(wparam) == kGitHubId || LOWORD(wparam) == kUpdateId) {
+            const bool github = LOWORD(wparam) == kGitHubId;
+            const HWND action = github ? g_state->github_button : g_state->update_button;
+            if (!g_state->settings_visible || HIWORD(wparam) != BN_CLICKED ||
+                !IsWindowVisible(action) || !IsWindowEnabled(action)) return 0;
+            if (github) open_release_page();
+            else (void)perform_update();
             return 0;
         }
         if (LOWORD(wparam) == kExportLogId && HIWORD(wparam) == BN_CLICKED) {
             export_diagnostic_log();
             return 0;
         }
-        if (LOWORD(wparam) == kResultDigitId && HIWORD(wparam) == BN_CLICKED) {
-            g_state->settings.result_digit_shortcut =
-                SendMessageW(g_state->result_digit_checkbox, BM_GETCHECK, 0, 0) == BST_CHECKED;
-            set_status(g_state->settings.result_digit_shortcut
-                ? L"已开启：搜索结果中按 1-9 直接应用（小键盘 1-9 不作为快捷应用键）"
-                : L"已关闭：数字键 1-9 不再应用搜索结果", true);
-            return 0;
-        }
         if (LOWORD(wparam) == kDictionaryId) { edit_dictionary(); return 0; }
-        if (LOWORD(wparam) == kSlotRowToggleId && HIWORD(wparam) == BN_CLICKED) {
-            // The strip is switched from its combo, not a checkbox. A notification from a
-            // control that does not exist must not silently clear the setting.
-            if (!g_state->slot_row_checkbox || !IsWindow(g_state->slot_row_checkbox)) return 0;
-            g_state->settings.show_slot_row =
-                SendMessageW(g_state->slot_row_checkbox, BM_GETCHECK, 0, 0) == BST_CHECKED;
-            try { persist_settings(g_state->settings); }
-            catch (...) { set_status(L"快捷栏开关未能保存"); return 0; }
-            layout_controls(hwnd);
-            adjust_console_height();
-            set_status(g_state->settings.show_slot_row
-                ? L"已显示第二行快捷栏" : L"已隐藏第二行快捷栏", true);
-            return 0;
-        }
         if ((LOWORD(wparam) == kSlotRowKeyId || LOWORD(wparam) == kResultDigitKeyId) &&
             HIWORD(wparam) == CBN_SELCHANGE) {
-            // One dropdown carries both the on/off switch and the modifier, so the page
-            // does not need a checkbox plus a combo for the same setting. The selection is
-            // read once, then written to both the struct and the control, so a second
-            // notification cannot act on a stale value.
             const bool is_slot_row = LOWORD(wparam) == kSlotRowKeyId;
             const HWND combo = is_slot_row ? g_state->slot_row_key : g_state->result_digit_key;
-            const auto choice = static_cast<int>(SendMessageW(combo, CB_GETCURSEL, 0, 0));
-            if (choice < 0 || choice > static_cast<int>(kShortcutChoices.size()) - 1) return 0;
-
+            if (!g_state->settings_visible || !IsWindowVisible(combo) || reinterpret_cast<HWND>(lparam) != combo) return 0;
+            const auto choice = SendMessageW(combo, CB_GETCURSEL, 0, 0);
+            if (choice != 0 && choice != 1) { sync_digit_options(); return 0; }
             auto updated = g_state->settings;
-            if (is_slot_row) {
-                updated.show_slot_row = choice != 0;
-                updated.slot_row_modifier = choice ? kShortcutChoices[static_cast<size_t>(choice)].modifier : L"";
-            } else {
-                updated.result_digit_shortcut = choice != 0;
-                updated.result_digit_modifier = choice ? kShortcutChoices[static_cast<size_t>(choice)].modifier : L"";
-            }
-            // The two groups must never resolve to the same combination, or one of them
-            // silently never fires.
-            if (shortcut_groups_conflict(updated)) {
-                const auto other = is_slot_row ? L"数字键应用" : L"第二行快捷栏";
-                set_status(L"这个组合已被「" + std::wstring(other) +
-                    L"」占用，请换一个；冲突的组合已在下拉框里标注");
-                // Put the control back to what is actually stored. Leaving the rejected
-                // value on display let the next save read it back and apply it anyway,
-                // which is why the setting appeared to change at random.
-                const auto restore = is_slot_row
-                    ? (g_state->settings.show_slot_row
-                        ? modifier_combo_index(g_state->settings.slot_row_modifier) : 0)
-                    : (g_state->settings.result_digit_shortcut
-                        ? modifier_combo_index(g_state->settings.result_digit_modifier) : 0);
-                SendMessageW(combo, CB_SETCURSEL, restore, 0);
-                refresh_shortcut_choice_labels();
-                SendMessageW(combo, CB_SETCURSEL, restore, 0);
-                InvalidateRect(combo, nullptr, FALSE);
-                return 0;
-            }
+            auto& enabled = is_slot_row ? updated.show_slot_row : updated.result_digit_shortcut;
+            if (enabled == (choice != 0)) return 0;
+            enabled = choice != 0;
             try { persist_settings(updated); }
             catch (...) {
-                const auto restore=is_slot_row?(g_state->settings.show_slot_row?modifier_combo_index(g_state->settings.slot_row_modifier):0):
-                    (g_state->settings.result_digit_shortcut?modifier_combo_index(g_state->settings.result_digit_modifier):0);
-                SendMessageW(combo,CB_SETCURSEL,restore,0);
-                set_status(L"快捷键保存失败，原设置已恢复");return 0;
+                sync_digit_options();
+                InvalidateRect(combo, nullptr, FALSE);
+                set_status(L"保存失败，原设置已恢复"); return 0;
             }
             g_state->settings = std::move(updated);
-            SearchRedrawGuard redraw(hwnd);
-            refresh_shortcut_choice_labels();
-            // 在设置页只影响选项标签；快捷槽可见性在返回时统一布局。
-            if(!g_state->settings_visible) {
-                g_state->layout_pending=true;g_state->geometry_paint_pending=true;
-                adjust_console_height();
-            }
+            if (is_slot_row && !choice && g_state->home.cursor >= 9) home_cursor(g_state->home.cursor - 9, false);
+            sync_digit_options();
             InvalidateRect(g_state->slot_row_key,nullptr,FALSE);
             InvalidateRect(g_state->result_digit_key,nullptr,FALSE);
-            if (is_slot_row && !g_state->settings.show_slot_row)
-                set_status(L"已关闭第二行快捷栏", true);
-            else set_status(L"快捷键设置已保存", true);
+            set_status(is_slot_row ? (g_state->settings.show_slot_row ? L"已切换为双排快捷栏" : L"已切换为单排，第二排绑定已保留")
+                                   : (g_state->settings.result_digit_shortcut ? L"可按 1–9 应用搜索结果" : L"已关闭搜索结果数字快捷键"), true);
             return 0;
         }
         if (LOWORD(wparam) == kImeModeId && HIWORD(wparam) == CBN_SELCHANGE) {
@@ -6861,6 +6764,7 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpar
             SearchRedrawGuard redraw(hwnd);
             // Build the complete hidden view before touching replacement/drag/view state.
             // Failure leaves the old view and committed personal model intact and retryable.
+            end_home_tab();
             const bool already_initialized=g_state->settings_initialized;
             if (!g_state->settings_visible && !ensure_settings_controls(hwnd)) {
                 set_status(L"设置控件创建失败，当前配置未改变；请再次打开设置重试",true);
@@ -6869,31 +6773,27 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpar
             if(g_state->result_drag_armed || g_state->result_click_pending)finish_result_drag(false);
             if (g_state->replacement_slot >= 0) cancel_slot_replacement();
             g_state->settings_visible=!g_state->settings_visible;
-            // State changes without a geometry delta still require this selected face.
+            g_state->management = false;
+            SetWindowTextW(g_state->preferences, g_state->settings_visible ? L"返回" : L"设置");
             InvalidateRect(g_state->preferences,nullptr,FALSE);
             g_state->geometry_paint_pending=true;g_state->layout_pending=true;
             if(g_state->settings_visible) {
                 // The first ensure already synced. Later opens read any committed model changes.
                 if (already_initialized) sync_settings_controls();
             }
-            RECT client{};GetClientRect(hwnd,&client);
-            g_state->settings_extent=g_state->settings_visible?
-                (client.right*96/GetDpiForWindow(hwnd)<440?378:kSettingsHeight):0;
-            g_state->expand_to=g_state->settings_extent;
-            g_state->settings_animation_active=false;KillTimer(hwnd,kSettingsAnimationTimerId);
             update_slot_undo_control();
             if (g_state->settings_visible) {
-                set_status(L"设置即时保存 · Esc 返回搜索 · 直接输入可继续搜索");
+                set_status(settings_help());
             } else if (g_state->results_dirty) {
                 populate_results(false, true);
             } else {
                 wchar_t query[512]{}; GetWindowTextW(g_state->search, query, 512);
                 describe_results(query, filter_name(), shortcut_list_mode());
             }
-            adjust_console_height(true);
+            adjust_console_height();
             if (!g_state->settings_visible) protect_result_selection();
             redraw.finish();
-            if (!g_state->modal_depth && GetFocus() == g_state->preferences) SetFocus(g_state->search);
+            if (!g_state->modal_depth) SetFocus(g_state->settings_visible ? settings_page_tab() : g_state->search);
             return 0;
         }
         if (LOWORD(wparam) == kFilterId && HIWORD(wparam) == CBN_SELENDOK) {
@@ -6904,8 +6804,10 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpar
         }
         if ((LOWORD(wparam) == kSearchId && HIWORD(wparam) == EN_CHANGE) ||
             (LOWORD(wparam) == kFilterId && HIWORD(wparam) == CBN_SELCHANGE)) {
+            end_home_tab();
+            if (LOWORD(wparam) == kFilterId) g_state->home.text_entry = false;
             ++g_state->query_revision;
-            // The search bar stays visible in Settings. Never let it target hidden stale rows.
+            // A programmatic query change must reveal the new list, never stale rows.
             if (g_state->settings_visible) {
                 g_state->results_dirty = true;
                 reveal_search_page();
@@ -6914,44 +6816,27 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpar
             }
             return 0;
         }
-        // CBN_DROPDOWN arrives after the list has been made visible, which is why the
-        // first paint of a freshly opened list could still be the default white face.
-        // Claim the paint before it happens: WM_ERASEBKGND of the popup now runs the same
-        // dark fill and the region is applied before any row is drawn.
-        if ((LOWORD(wparam) == kFilterId || LOWORD(wparam) == kLightThemeId ||
-             LOWORD(wparam) == kImeModeId || LOWORD(wparam) == kSlotRowKeyId ||
-             LOWORD(wparam) == kResultDigitKeyId) && HIWORD(wparam) == CBN_SELENDCANCEL) {
-            theme_combo_popup(LOWORD(wparam) == kFilterId ? g_state->filter
-                            : LOWORD(wparam) == kLightThemeId ? g_state->light_theme
-                            : LOWORD(wparam) == kImeModeId ? g_state->ime_mode_combo
-                            : LOWORD(wparam) == kSlotRowKeyId ? g_state->slot_row_key
-                            : g_state->result_digit_key);
-            return 0;
-        }
-        if ((LOWORD(wparam) == kFilterId || LOWORD(wparam) == kLightThemeId ||
-             LOWORD(wparam) == kImeModeId || LOWORD(wparam) == kSlotRowKeyId ||
-             LOWORD(wparam) == kResultDigitKeyId) && HIWORD(wparam) == CBN_DROPDOWN) {
-            theme_combo_popup(LOWORD(wparam) == kFilterId ? g_state->filter
-                            : LOWORD(wparam) == kLightThemeId ? g_state->light_theme
-                            : LOWORD(wparam) == kImeModeId ? g_state->ime_mode_combo
-                            : LOWORD(wparam) == kSlotRowKeyId ? g_state->slot_row_key
-                            : g_state->result_digit_key);
-            return 0;
+        // All setting dropdowns share the same theme and cancel policy.
+        if (HIWORD(wparam) == CBN_SELENDCANCEL || HIWORD(wparam) == CBN_DROPDOWN) {
+            const auto combo = GetDlgItem(hwnd, LOWORD(wparam));
+            if (combo && (combo == g_state->filter || combo == g_state->light_theme || combo == g_state->hotkey_combo ||
+                combo == g_state->ime_mode_combo || combo == g_state->outside_combo || combo == g_state->slot_row_key ||
+                combo == g_state->result_digit_key)) {
+                theme_combo_popup(combo);
+                return 0;
+            }
         }
         if (LOWORD(wparam) >= kSlotFirstId &&
             LOWORD(wparam) < kSlotFirstId + 9 && HIWORD(wparam) == BN_CLICKED) {
-            const int index = LOWORD(wparam) - kSlotFirstId;
-            const bool occupied = !g_state->settings.slots[static_cast<size_t>(index)].empty();
-            if (!occupied || current_modifiers() == MOD_SHIFT) begin_slot_replacement(index+9);
-            else {
-                const auto reply = execute_slot(index);
-                if (!reply.pending) set_status(utf8_to_wide(reply.message.c_str()), reply.succeeded);
-            }
+            // The first row is a passive drop target. Home clicks belong to LISTBOX.
             return 0;
         }
         if (LOWORD(wparam) >= kSlotRowFirstId &&
             LOWORD(wparam) < kSlotRowFirstId + 9 && HIWORD(wparam) == BN_CLICKED) {
+            if (g_state->settings_visible || !shortcut_list_mode() || !g_state->settings.show_slot_row) return 0;
             const int index = LOWORD(wparam) - kSlotRowFirstId;
+            if (recent_visible()) { apply_home_cell(9 + index); return 0; }
+            if (shortcut_list_mode()) { leave_number_input(); home_cursor(9 + index, true); }
             const bool occupied = !g_state->settings.row_slots[static_cast<size_t>(index)].empty();
             // Empty slots start an explicit picker, never bind a hidden stale selection.
             if (!occupied || current_modifiers() == MOD_SHIFT) begin_slot_replacement(index);
@@ -6969,16 +6854,30 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpar
             apply_hotkey_choice();
             return 0;
         }
-        if (LOWORD(wparam) == kHotkeyComboId && HIWORD(wparam) == CBN_DROPDOWN) {
-            theme_combo_popup(g_state->hotkey_combo);
-            return 0;
-        }
         if (LOWORD(wparam) == kImportId && HIWORD(wparam) == BN_CLICKED) {
             import_settings();
             return 0;
         }
         if (LOWORD(wparam) == kExportId && HIWORD(wparam) == BN_CLICKED) {
             export_settings();
+            return 0;
+        }
+        if (LOWORD(wparam) == kOutsideId && HIWORD(wparam) == CBN_SELCHANGE) {
+            const HWND combo = g_state->outside_combo;
+            if (!g_state->settings_visible || !IsWindowVisible(combo)) return 0;
+            const auto choice = SendMessageW(combo, CB_GETCURSEL, 0, 0);
+            const auto previous = outside_choice(g_state->settings);
+            if (choice < 0 || choice > 1 || choice == previous) return 0;
+            try {
+                persist_settings_update([choice](xfx::Settings& settings) {
+                    settings.auto_close = choice == 0;
+                    if (settings.auto_close) settings.fixed_window = false;
+                });
+                set_status(choice ? L"已保存：切换窗口时保持打开" : L"已保存：切换窗口时自动收起", true);
+            } catch (...) {
+                SendMessageW(combo, CB_SETCURSEL, previous, 0);
+                set_status(L"保存失败，已保留原来的收起方式");
+            }
             return 0;
         }
         if (LOWORD(wparam) == kLightThemeId && HIWORD(wparam) == CBN_SELCHANGE) {
@@ -6995,6 +6894,8 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpar
         break;
     case WM_SHOWWINDOW:
         if(!wparam && g_state) {
+            end_home_tab();
+            g_state->home = {};
             finish_result_drag(false);
             // No list rebuild while hiding: publishing rows could re-show child windows.
             g_state->replacement_slot=-1;
@@ -7003,14 +6904,16 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpar
         }
         break;
     case WM_ACTIVATE:
-        if(LOWORD(wparam)!=WA_INACTIVE && !HIWORD(wparam) && IsWindowVisible(g_state->search)) {
+        if (LOWORD(wparam) == WA_INACTIVE) end_home_tab();
+        if(LOWORD(wparam)!=WA_INACTIVE && !HIWORD(wparam) && (g_state->settings_visible || IsWindowVisible(g_state->search))) {
 #ifdef XFX_CONSOLE_TEST
             TestCpuPhase cpu_activate("activate-focus");
 #endif
             // DefWindowProc would focus the top-level first; show_console then focused
             // EDIT again. Route activation to the existing child in one IME handoff.
             const HWND focused=GetFocus();
-            if(!focused || focused==hwnd || !IsChild(hwnd,focused))SetFocus(g_state->search);
+            if (!focused || focused == hwnd || !IsChild(hwnd, focused))
+                SetFocus(g_state->settings_visible ? settings_page_tab() : g_state->search);
             return 0;
         }
         if(LOWORD(wparam)==WA_INACTIVE && g_state && !g_state->modal_depth) {
@@ -7059,20 +6962,24 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpar
     }
     case WM_DESTROY:
         ++g_state->query_revision;
+        KillTimer(hwnd, kRecentHoldTimer);
+        g_state->held_digit = 0;
+        g_state->home = {};
         g_state->replacement_slot=-1;g_state->slot_undo={};g_state->undo_slot_button=nullptr;
         g_state->pre_picker_query.clear();
         g_state->pre_picker_key.clear();
         KillTimer(hwnd,kUndoSlotTimer);
-        KillTimer(hwnd,0xB003); KillTimer(hwnd,kSettingsAnimationTimerId);
+        KillTimer(hwnd,0xB003);
         KillTimer(hwnd, kDragTimerId);
         // The drag poll owns a 30 ms timer on this window. Closing mid-drag left it running
         // against a destroyed HWND; it then fired into the NEXT session and could bind from
         // a stale cursor reading.
         KillTimer(hwnd, kResultDragTimerId);
+        g_state->drop_tray_visible = false; // do not resize a dying window
         finish_result_drag(false);
         if (GetCapture() == hwnd) ReleaseCapture();
         for (const auto& entry : g_state->button_hovers) KillTimer(entry.first, kButtonHoverTimerId);
-        g_state->button_hovers.clear();g_state->shortcut_label_signature.clear();
+        g_state->button_hovers.clear();
         release_all_paint_surfaces();
         g_state->drag_pending = false;
         g_state->drag_active = false;
@@ -7081,32 +6988,33 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpar
         g_state->result_click_action = ResultAction::None;
         clear_result_data();
         g_state->result_pages = {}; // do not retain queries across palette sessions
-        g_state->result_actions.reset();
-        g_state->result_badge.reset();
+        // Keep only the bounded, text-free tile allocation between palette opens.
+        g_state->slot_face.needs_clear = true;
+        g_state->mixed_results = false;
         g_state->results_dirty=true;g_state->results_paint_pending=false;
         g_state->geometry_paint_pending=false;g_state->layout_pending=false;
         g_state->redraw_transaction=false;
         if (g_state->font) DeleteObject(g_state->font);
-        if (g_state->slot_number_font) DeleteObject(g_state->slot_number_font);
-        if(g_state->status_font)DeleteObject(g_state->status_font);
+        if (g_state->caption_font) DeleteObject(g_state->caption_font);
+        if (g_state->shortcut_font) DeleteObject(g_state->shortcut_font);
+        g_state->text.reset();
         if (g_state->background_brush) DeleteObject(g_state->background_brush);
         if (g_state->input_brush) DeleteObject(g_state->input_brush);
         if(g_state->search_brush)DeleteObject(g_state->search_brush);
         g_state->font = nullptr;
+        g_state->caption_font = g_state->shortcut_font = nullptr;
         g_state->measured_search_font=nullptr;g_state->measured_search_height=0;
-        g_state->slot_number_font = nullptr;
-        g_state->status_font=nullptr;
         g_state->background_brush = nullptr;
         g_state->input_brush = nullptr;
         g_state->search_brush=nullptr;
         reset_settings_controls();
         reset_primary_slot_controls();
-        g_state->settings_visible=false;g_state->settings_extent=0;
+        g_state->settings_visible=false;
         if (IsWindow(g_state->tooltip)) DestroyWindow(g_state->tooltip);
         g_state->tooltip=nullptr;g_state->tooltip_texts.clear();
         g_state->status = nullptr;
         g_state->version_label = nullptr;
-        g_state->update_button = nullptr;
+        g_state->results = nullptr;
         g_state->window = nullptr;
         g_state->ime_source_window = nullptr;
         g_state->tooltip = nullptr;
@@ -7133,12 +7041,20 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpar
             xfx::paint_round_rect(dc, frame, colors().background,
                 static_cast<float>(px(8)), colors().divider);
         }
-        const RECT search_area = toolbar_layout(hwnd).search_surface;
-        xfx::paint_round_rect(dc,search_area,colors().search,static_cast<float>(px(4)),GetFocus()==g_state->search?colors().accent:colors().divider);
-        Gdiplus::Graphics graphics(dc);graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
-        graphics.TranslateTransform(static_cast<float>(px(23)),static_cast<float>(px(28)));graphics.ScaleTransform(dpi/96.0f,dpi/96.0f);
-        Gdiplus::Pen pen(vector_color(colors().icon),1.5f);pen.SetStartCap(Gdiplus::LineCapRound);pen.SetEndCap(Gdiplus::LineCapRound);
-        graphics.DrawEllipse(&pen,-7.5f,-7.5f,10.5f,10.5f);graphics.DrawLine(&pen,1.5f,1.5f,7.5f,7.5f);
+        if (g_state->settings_visible) {
+            if (!g_state->management) {
+                const SettingsGrid grid(client.right * 96 / dpi, client.bottom * 96 / dpi - 56 - kFooterHeight);
+                const LONG top = px(56 + (grid.field_y(2) + SettingsGrid::row + grid.field_y(3)) / 2);
+                const RECT line{px(SettingsGrid::pad), top, client.right - px(SettingsGrid::pad), top + 1};
+                SetDCBrushColor(dc, colors().divider);
+                FillRect(dc, &line, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+            }
+        } else {
+            const RECT search_area = toolbar_layout(hwnd).search_surface;
+            xfx::paint_round_rect(dc,search_area,colors().search,static_cast<float>(px(4)),GetFocus()==g_state->search?colors().accent:colors().divider);
+            xfx::icons::draw_at(dc, static_cast<float>(px(22)), static_cast<float>(px(kToolbarCenterY)),
+                                xfx::icons::Tool::Search, colors().icon, dpi);
+        }
         } // Commit memory frame before ending the clipped paint DC.
         EndPaint(hwnd,&paint);
         g_state->initial_frame_painted = true;
@@ -7210,7 +7126,8 @@ void show_console(bool visible = true) {
         stages.next("open-focus");
 #endif
         if(GetForegroundWindow()!=g_state->window)SetForegroundWindow(g_state->window);
-        if(GetFocus()!=g_state->search)SetFocus(g_state->search);
+        const HWND target = g_state->settings_visible ? settings_page_tab() : g_state->search;
+        if (GetFocus() != target) SetFocus(target);
 #ifdef XFX_CONSOLE_TEST
         stages.next("open-ensure");
 #endif
@@ -7237,8 +7154,8 @@ void show_console(bool visible = true) {
         rebuild_customized_catalog();
         g_state->catalog_initialized = true;
     }
+    g_state->home = {};
     g_state->settings_visible = false;
-    g_state->settings_extent = 0;
     INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_WIN95_CLASSES};
     InitCommonControlsEx(&controls);
 
@@ -7257,19 +7174,13 @@ void show_console(bool visible = true) {
 #ifdef XFX_CONSOLE_TEST
         stages.next("open-font-theme");
 #endif
-    g_state->font = CreateFontW(-14, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-                                DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                                CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
-    g_state->slot_number_font = CreateFontW(-9, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-                                DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                                CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+    // WM_CREATE creates the entire font set at the destination monitor DPI.
     refresh_host_theme(true);
 
     RECT work_area = {};
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &work_area, 0);
     const int window_width = 520;
-    const int window_height = 56 + kShortcutHeight + kLayerStyleRowHeight + 22 +
-                              (g_state->settings.show_slot_row ? kSlotRowHeight : 0);
+    const int window_height = ConsoleBody{}.height(0);
     POINT cursor{}; GetCursorPos(&cursor);
     MONITORINFO monitor{sizeof(monitor)};
     if (GetMonitorInfoW(MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST), &monitor)) work_area = monitor.rcWork;
@@ -7311,7 +7222,7 @@ void show_console(bool visible = true) {
     if(created.left!=scaled_x || created.top!=scaled_y || created.right-created.left!=scaled_width)
         SetWindowPos(g_state->window,nullptr,scaled_x,scaled_y,scaled_width,created.bottom-created.top,SWP_NOACTIVATE|SWP_NOZORDER);
     adjust_console_height();
-    refresh_update_ui(); // A newly created button must inherit the live updater state before first paint.
+    refresh_update_ui(); // Keep the script bridge current even without a settings window.
     if (visible) {
 #ifdef XFX_CONSOLE_TEST
         stages.next("open-ime-capture");

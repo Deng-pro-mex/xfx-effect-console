@@ -21,7 +21,7 @@ constexpr ThemeColors kDark{
     RGB(189, 54, 68),    // effect_badge
     RGB(34, 123, 57),    // preset_badge
     RGB(130, 130, 130),  // disabled
-    RGB(55, 142, 240), RGB(57, 184, 106), RGB(227, 93, 106),
+    RGB(74, 161, 255), RGB(57, 184, 106), RGB(227, 93, 106),
     RGB(48,48,48), RGB(128,128,128), RGB(112,112,112)
 };
 
@@ -40,11 +40,31 @@ constexpr ThemeColors kLight{
     RGB(189, 54, 68),    // effect_badge
     RGB(34, 123, 57),    // preset_badge
     RGB(115, 115, 115),  // disabled
-    RGB(20, 111, 203), RGB(22, 111, 60), RGB(176, 37, 54),
+    RGB(16, 98, 182), RGB(22, 111, 60), RGB(176, 37, 54),
     RGB(255,255,255), RGB(120,120,120), RGB(120,120,120)
 };
 
 } // namespace
+
+// Check the named family once, before GDI can silently substitute a different
+// face from DirectWrite. No font files are installed or loaded from disk by us.
+const wchar_t* ui_font_family() noexcept {
+    static const auto family = [] {
+        HDC dc = CreateCompatibleDC(nullptr);
+        if (!dc) return kFallbackUiFont;
+        LOGFONTW query{};
+        query.lfCharSet = DEFAULT_CHARSET;
+        wcscpy_s(query.lfFaceName, kPreferredUiFont);
+        bool found = false;
+        EnumFontFamiliesExW(dc, &query, [](const LOGFONTW*, const TEXTMETRICW*, DWORD, LPARAM data) -> int {
+            *reinterpret_cast<bool*>(data) = true;
+            return 0;
+        }, reinterpret_cast<LPARAM>(&found), 0);
+        DeleteDC(dc);
+        return found ? kPreferredUiFont : kFallbackUiFont;
+    }();
+    return family;
+}
 
 const ThemeColors& theme_colors(bool light_theme) noexcept {
     return light_theme ? kLight : kDark;
@@ -76,10 +96,16 @@ bool is_light_background(COLORREF background) noexcept {
 // 1.7:1 - effectively invisible. The host's own panel colour is not worth unreadable text,
 // so when the derived page fails the contrast budget the plain palette is used instead.
 bool palette_is_readable(const ThemeColors& colours) noexcept {
-    return contrast_ratio(colours.text, colours.background) >= 4.5 &&
-           contrast_ratio(colours.text, colours.input) >= 4.5 &&
+    // Host greys vary with the AE brightness slider. Small labels must stay
+    // readable on their own surfaces, not just on the surrounding page.
+    for (COLORREF bg : {colours.background, colours.input, colours.search, colours.surface}) {
+        if (contrast_ratio(colours.text, bg) < 4.5 || contrast_ratio(colours.muted, bg) < 4.5) return false;
+    }
+    return contrast_ratio(colours.text, colours.button_pressed) >= 4.5 &&
+           contrast_ratio(colours.text, colours.button) >= 4.5 &&
            contrast_ratio(colours.selected_text, colours.selected) >= 4.5 &&
-           contrast_ratio(colours.muted, colours.background) >= 3.0;
+           contrast_ratio(colours.accent, colours.surface) >= 4.5 &&
+           contrast_ratio(colours.success, colours.surface) >= 4.5;
 }
 
 ThemeColors resolve_theme(ThemeMode mode, std::optional<COLORREF> host_background) noexcept {
@@ -102,9 +128,15 @@ ThemeColors resolve_theme(ThemeMode mode, std::optional<COLORREF> host_backgroun
     c.button = shade(light ? -12 : 18); c.button_pressed = shade(light ? -26 : 36);
     c.divider = shade(light ? -48 : 41);
     c.search = shade(light ? 18 : 16);
-    // A host colour that lands in the middle of the range produces a page where its own
-    // text cannot be read. Fall back to the palette that is guaranteed readable.
-    if (!palette_is_readable(c)) return light ? kLight : kDark;
+    // Keep the host shade where possible. Increase ink contrast first; only
+    // fall back to a fixed background for otherwise unreadable midtones.
+    if (!palette_is_readable(c)) {
+        c.text = c.icon = light ? RGB(22,22,22) : RGB(224,224,224);
+        c.muted = light ? RGB(72,72,72) : RGB(192,192,192);
+        c.accent = light ? RGB(10,81,157) : RGB(103,187,255);
+        c.success = light ? RGB(13,91,51) : RGB(72,207,121);
+        if (!palette_is_readable(c)) return light ? kLight : kDark;
+    }
     return c;
 }
 

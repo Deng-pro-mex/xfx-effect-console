@@ -37,10 +37,8 @@ static void check_filter_background_transitions(const fs::path& artifacts={}) {
     SetWindowTextW(g_state->search,L"");pump();
     const auto transition=[&](int selection){
         pump();
-        const int rows=selection==3?static_cast<int>(g_state->settings.favorites.size()):8;
-        const int strip=g_state->settings.show_slot_row?kSlotRowHeight:0;
-        const int expected_height=ui_px(56+rows*kResultHeight+strip+kSlotStripRowHeight+
-            kLayerStyleRowHeight+22);
+        const int rows=selection==3?static_cast<int>(g_state->settings.favorites.size()):9;
+        const int expected_height=ui_px(56+rows*kResultHeight+kFooterHeight);
         RECT previous_client{};GetClientRect(g_state->window,&previous_client);
         const bool geometry_changes=previous_client.bottom!=expected_height ||
             (GetWindowLongPtrW(g_state->results,GWL_STYLE)&LBS_MULTICOLUMN)!=0;
@@ -59,14 +57,17 @@ static void check_filter_background_transitions(const fs::path& artifacts={}) {
         SendMessageW(g_state->window,WM_COMMAND,MAKEWPARAM(kFilterId,CBN_SELCHANGE),reinterpret_cast<LPARAM>(g_state->filter));
         pump();GdiFlush();
         RECT client{};GetClientRect(g_state->window,&client);
-        const auto style=child_rect_in_parent(g_state->window,g_state->layer_style_buttons[0]);
+        for (auto& group : {g_state->slot_buttons, g_state->slot_row_buttons, g_state->layer_style_buttons})
+            for (HWND button : group) assert(!IsWindowVisible(button));
+        const auto list=child_rect_in_parent(g_state->window,g_state->results);
+        assert(list.top == ui_px(56) && list.bottom == ui_px(56+rows*kResultHeight));
         const auto status=child_rect_in_parent(g_state->window,g_state->status);
         HRGN region=CreateRectRgn(0,0,0,0);assert(GetWindowRgn(g_state->window,region)!=ERROR);
         assert(PtInRegion(region,client.right/2,client.bottom-2));
-        assert(PtInRegion(region,(style.left+style.right)/2,style.top+2));DeleteObject(region);
-        const POINT samples[]{{ui_px(2),style.top+ui_px(8)},
-            {client.right/2,style.top-ui_px(2)},
-            {client.right/2,style.bottom+ui_px(1)},
+        assert(PtInRegion(region,list.left+2,list.bottom-2));DeleteObject(region);
+        const POINT samples[]{{ui_px(2),list.top+ui_px(8)},
+            {client.right/2,list.top-ui_px(2)},
+            {client.right/2,list.bottom+ui_px(1)},
             {client.right/2,client.bottom-2},
             {ui_px(3),(status.top+status.bottom)/2}};
         HDC dc=GetDC(g_state->window);
@@ -86,7 +87,7 @@ static void check_filter_background_transitions(const fs::path& artifacts={}) {
             std::wstring(g_state->settings.theme_mode==xfx::ThemeMode::Light?L"light-":L"dark-")+std::to_wstring(selection)+L".png"));
         assert(good && "Filter resize failed to repaint parent footer/gaps before a forced repaint");
         RECT window{};GetWindowRect(g_state->window,&window);
-        // Both visible slot strips remain in the geometry budget.
+        // No reserved space for hidden shortcuts or styles.
         assert(client.bottom==expected_height);
         assert(window.bottom-window.top==client.bottom);
         assert(g_test_search_count==searches+1);

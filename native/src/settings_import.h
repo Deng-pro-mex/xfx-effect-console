@@ -8,17 +8,14 @@ void SettingsStore::validate_import(const Settings& settings) {
     if(static_cast<int>(settings.theme_mode)<0 || static_cast<int>(settings.theme_mode)>2 ||
        static_cast<int>(settings.ime_mode)<0 || static_cast<int>(settings.ime_mode)>3)
         throw std::invalid_argument("主题或输入法模式无效，未导入。");
-    const auto modifier=[](const std::wstring& value) {
-        if(value.empty())return UINT{0};
+    // These two fields are retained for rollback only. Keep checking their
+    // syntax but allow empty or matching modifiers: neither is an active binding.
+    for (const auto* value : {&settings.slot_row_modifier, &settings.result_digit_modifier}) {
+        if (value->empty()) continue;
         HotkeySpec spec{};
-        if(!parse_hotkey(value+L"+1",&spec) || spec.virtual_key!='1')throw std::invalid_argument("数字快捷键修饰键无效，未导入。");
-        return spec.modifiers;
-    };
-    const UINT row=modifier(settings.slot_row_modifier),results=modifier(settings.result_digit_modifier);
-    if((settings.show_slot_row && row==0) || (settings.result_digit_shortcut && results==0))
-        throw std::invalid_argument("1–9已保留给第一排；请为第二排和搜索结果配置修饰键后再导入。");
-    if(settings.show_slot_row && settings.result_digit_shortcut && row==results)
-        throw std::invalid_argument("第二排与搜索结果快捷键冲突，未导入。");
+        if (!parse_hotkey(*value + L"+1", &spec) || spec.virtual_key != '1')
+            throw std::invalid_argument("旧版数字快捷键格式无效，未导入。");
+    }
 }
 
 Settings SettingsStore::load_import(const std::filesystem::path& path) {

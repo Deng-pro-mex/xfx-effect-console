@@ -809,10 +809,21 @@ static void settings_round_trip() {
 
 static void strict_import_preserves_invalid_input() {
     const auto path=std::filesystem::temp_directory_path()/"xfx-import-validation-test.ini";
-    for(const auto* text:{"", "# comment only\n", "Hello=world\n", "ShowSlotRow=yes\n", "RowSlot0oops=x\n", "Slot1=x\nSlot1=y\n", "ResultDigitShortcut=1\nResultDigitModifier=\n", "SlotRowModifier=Ctrl\nResultDigitModifier=Ctrl\n", "Hotkey=nonsense\n"}) {
+    for(const auto* text:{"", "# comment only\n", "Hello=world\n", "ShowSlotRow=yes\n", "RowSlot0oops=x\n", "Slot1=x\nSlot1=y\n", "ResultDigitModifier=not-a-key\n", "SlotRowModifier=Ctrl\nSlotRowModifier=Ctrl\n", "Hotkey=nonsense\n"}) {
         {std::ofstream out(path,std::ios::binary|std::ios::trunc);out<<text;}
         bool rejected=false;try{xfx::SettingsStore::load_import(path);}catch(const std::exception&){rejected=true;}
         assert(rejected);
+    }
+    for (const auto* modifier : {"", "Ctrl"}) {
+        { std::ofstream out(path, std::ios::binary | std::ios::trunc);
+          out << "ShowSlotRow=1\nResultDigitShortcut=1\nRowSlot0=Glow\nSlotRowModifier=" << modifier
+              << "\nResultDigitModifier=" << modifier << "\n"; }
+        const auto profile = xfx::SettingsStore::load_import(path);
+        assert(profile.show_slot_row && profile.result_digit_shortcut && profile.row_slots[0] == L"Glow");
+        assert(profile.slot_row_modifier == profile.result_digit_modifier);
+        assert(profile.slot_row_modifier == (*modifier ? L"Ctrl" : L""));
+        xfx::SettingsStore::save(path, profile);
+        assert(xfx::SettingsStore::load_import(path) == profile);
     }
     xfx::Settings expected;expected.row_slots[0]=L"Glow";expected.slot_button_labels[0]=L"备注";
     xfx::SettingsStore::save(path,expected);
@@ -824,7 +835,7 @@ static void strict_import_preserves_invalid_input() {
     const auto legacy=xfx::SettingsStore::load_import(path);
     assert(legacy.slot_button_labels[0]==L"note" && legacy.ime_mode==xfx::ImeMode::ChineseOnOpen);
     std::filesystem::remove(path);
-    std::cout<<"PASS strict imports reject empty/foreign/duplicate/invalid/conflicting inputs and protect second-row fields\n";
+    std::cout<<"PASS strict imports reject empty/foreign/duplicate/invalid input; accept empty/matching legacy chords and preserve slots\n";
 }
 
 static void hotkey_parser_accepts_custom_shortcuts() {

@@ -11,7 +11,7 @@ $binary = Join-Path $output 'ui-theme-tests.exe'
 $arguments = @('/nologo', '/utf-8', '/std:c++20', '/EHsc', '/W4', '/WX', '/DUNICODE', '/D_UNICODE',
     "/I$msvc\include", "/I$kit\Include\$version\ucrt", "/I$kit\Include\$version\shared", "/I$kit\Include\$version\um",
     "/I$ProjectRoot\native\src", (Join-Path $ProjectRoot 'native\src\ui_theme.cpp'),
-    (Join-Path $ProjectRoot 'native\tests\ui_theme_tests.cpp'), "/Fo$output\", "/Fe$binary", '/link', '/MANIFESTUAC:NO',
+    (Join-Path $ProjectRoot 'native\tests\ui_theme_tests.cpp'), "/Fo$output\", "/Fe$binary", '/link', '/MANIFESTUAC:NO', 'gdi32.lib',
     "/LIBPATH:$msvc\lib\x64", "/LIBPATH:$kit\Lib\$version\um\x64", "/LIBPATH:$kit\Lib\$version\ucrt\x64")
 & "$msvc\bin\Hostx64\x64\cl.exe" @arguments
 if ($LASTEXITCODE -ne 0) { throw "Theme test build failed: $LASTEXITCODE" }

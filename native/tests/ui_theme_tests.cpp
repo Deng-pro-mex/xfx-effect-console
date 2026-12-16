@@ -59,6 +59,24 @@ int main() {
             require(contrast(c.disabled, c.background) >= 3.0, "disabled labels are too faint to locate");
         }
     });
+    test("small text remains readable across the full host brightness range", [] {
+        for (const int level : {28, 32, 48, 52, 210, 230, 237}) {
+            const auto bg = RGB(level, level, level);
+            require(xfx::resolve_theme(xfx::ThemeMode::Follow, bg).background == bg, "lost readable AE shade");
+        }
+        for (int level = 0; level <= 255; ++level) {
+            const auto c = xfx::resolve_theme(xfx::ThemeMode::Follow, RGB(level, level, level));
+            require(contrast(c.muted, c.background) >= 4.5, "status contrast");
+            require(contrast(c.muted, c.search) >= 4.5, "search hint contrast");
+            require(contrast(c.muted, c.surface) >= 4.5, "empty slot contrast");
+            require(contrast(c.text, c.button_pressed) >= 4.5, "hover label contrast");
+            require(contrast(c.accent, c.surface) >= 4.5, "recent shortcut digit contrast");
+            require(contrast(c.success, c.surface) >= 4.5, "home shortcut digit contrast");
+        }
+        for (auto mode : {xfx::ThemeMode::Dark, xfx::ThemeMode::Light, xfx::ThemeMode::Follow}) {
+            require(xfx::palette_is_readable(xfx::resolve_theme(mode)), "default palette contrast");
+        }
+    });
     test("normal and pressed buttons retain text contrast and state feedback", [] {
         for (const bool light : {false, true}) {
             const auto& c = xfx::theme_colors(light);

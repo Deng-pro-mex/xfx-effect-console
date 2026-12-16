@@ -45,12 +45,33 @@ static void check_search_navigation(const std::vector<xfx::CatalogItem>& catalog
     SendMessageW(edit, EM_GETSEL, reinterpret_cast<WPARAM>(&start), reinterpret_cast<LPARAM>(&end));
     assert(start == 0 && end == 3);
     key(VK_TAB, MOD_SHIFT); assert(filter_name() == L"最近" && !g_state->last_result_rows);
+    for (const auto& group : {g_state->slot_buttons, g_state->slot_row_buttons, g_state->layer_style_buttons})
+        for (HWND button : group) assert(!IsWindowVisible(button));
+    RECT empty{}; GetClientRect(window, &empty);
+    assert(std::abs(empty.bottom - ui_px(56 + kResultHeight + kFooterHeight)) <= 1);
+    preview(L"search-empty.png");
     key(VK_TAB); assert(filter_name() == L"全部" && selected() == 0);
     key(VK_TAB); assert(filter_name() == L"效果");
     SendMessageW(list, LB_SETCURSEL, 12, 0);
     SendMessageW(list, LB_SETTOPINDEX, 8, 0);
     const auto previous = selected_key();
     preview(L"search-results.png");
+    // Open settings on a scrolled, filtered result; leave Management by both exits.
+    const auto searches_before = g_test_search_count;
+    for (const bool escape : {false, true}) {
+        SendMessageW(g_state->preferences, BM_CLICK, 0, 0);
+        assert(GetFocus() == g_state->general_tab && !IsWindowVisible(list));
+        SendMessageW(g_state->manage_tab, BM_CLICK, 0, 0);
+        assert(GetFocus() == g_state->manage_tab && IsWindowVisible(g_state->refresh));
+        if (escape) SendMessageW(GetFocus(), WM_KEYDOWN, VK_ESCAPE, 0);
+        else SendMessageW(g_state->preferences, BM_CLICK, 0, 0);
+        complete_visible_frame();
+        assert(!g_state->settings_visible && GetFocus() == edit && IsWindowVisible(list));
+        assert(filter_name() == L"效果" && GetWindowTextLengthW(edit) == 3 && g_state->results == list);
+        assert(top() == 8 && selected() == 12 && selected_key() == previous);
+        assert(g_test_search_count == searches_before && g_pending_applies.empty());
+    }
+    std::cout << "PASS empty list height and scrolled selection after Back and Esc from Management\n";
     // Force the same stationary-pointer WM_MOUSEMOVE Windows posts after a resize.
     POINT anchor{20, 8}; ClientToScreen(list, &anchor);
     g_state->stationary_pointer = anchor;
@@ -100,7 +121,9 @@ static void check_search_navigation(const std::vector<xfx::CatalogItem>& catalog
     key(VK_ESCAPE); assert(shortcut_list_mode() && g_pending_applies.empty());
     key('3'); assert(g_state->replacement_slot == 11 && g_pending_applies.empty());
     key(VK_ESCAPE); assert(shortcut_list_mode());
-    key('2', MOD_CONTROL); assert(g_state->replacement_slot == 1 && g_pending_applies.empty());
+    key('2', MOD_CONTROL); assert(g_state->replacement_slot < 0 && g_pending_applies.empty());
+    key(VK_DOWN); key(VK_RIGHT); key(VK_RETURN);
+    assert(g_state->replacement_slot == 1 && g_pending_applies.empty());
     key(VK_ESCAPE); assert(shortcut_list_mode());
     type(L"bcc");
     g_state->search_composing = true;
@@ -131,8 +154,8 @@ static void check_search_navigation(const std::vector<xfx::CatalogItem>& catalog
     SendMessageW(g_state->results, WM_VSCROLL, MAKEWPARAM(SB_PAGEDOWN, 0), 0);
     assert(top() > 5 && selected() == top());
     SendMessageW(g_state->results, LB_SETTOPINDEX, 5, 0);
-    key('9', MOD_ALT); assert(g_pending_applies.empty()); // ninth row is below the viewport
-    key('2', MOD_ALT);
+    key('9', MOD_ALT); assert(g_pending_applies.empty());
+    key('2');
     assert(g_pending_applies.size() == 1 && g_pending_applies.front().item_key == item_key(expected[6].item));
     g_pending_applies.clear();
     // Replace the index while Settings still owns a hidden view. Old rows must stay readable

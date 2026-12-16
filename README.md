@@ -1,10 +1,28 @@
 # 效果控制台源码
 
-## 1.5.77 · 连续搜索、应用与快捷槽
+## 1.5.85 · 平滑小字和细线图标
 
-[下载 Windows x64 安装包](https://github.com/Deng-pro-mex/xfx-effect-console/releases/download/effect-console-v1.5.77/EffectConsoleInstaller-1.5.77.exe) · [版本说明与源码包](https://github.com/Deng-pro-mex/xfx-effect-console/releases/tag/effect-console-v1.5.77)
+[下载 Windows x64 安装包](https://github.com/Deng-pro-mex/xfx-effect-console/releases/download/effect-console-v1.5.85/EffectConsoleInstaller-1.5.85.exe) · [版本说明](https://github.com/Deng-pro-mex/xfx-effect-console/releases/tag/effect-console-v1.5.85) · [源码包](https://github.com/Deng-pro-mex/xfx-effect-console/releases/download/effect-console-v1.5.85/EffectConsole-1.5.85-source.zip) · [SHA-256 校验清单](https://github.com/Deng-pro-mex/xfx-effect-console/releases/download/effect-console-v1.5.85/SHA256SUMS.txt)
 
-保存工程、退出 After Effects 后安装。更新会保留个人配置；首次安装默认用 Ctrl+空格打开，已有配置使用自己的快捷键。
+请先保存工程、退出 After Effects，再运行安装包。升级保留个人配置和词库。首次安装默认按 Ctrl+空格打开，升级后仍使用原快捷键。
+
+**显示**优先使用本机已有的 Noto Sans SC 常规体，没有时使用微软雅黑 UI。不下载、不安装字体，也不修改 Windows 字体设置。面板标签、搜索结果和下拉选项使用 DirectWrite 灰度抗锯齿；输入框保留系统的光标、选区和输入法。图标改用 1.125 逻辑像素的细线，点击范围不变。
+
+**首页**把 1–9 缩为第一排左上角的小号数字。效果名称和图层样式字号不变。按住 Tab 临时查看最近使用，松开恢复原绑定。
+
+**搜索和筛选**只显示结果，空结果也不显示三排按钮。1–9 对应可见结果，当前行右侧显示置顶、收藏和加号。点击加号可填入第一排的下一个空位；要选位置，按住结果拖动，快捷栏会临时出现。松手完成绑定，按 Esc 取消。清空搜索并切回「全部」可返回首页。
+
+在 AE 时间线选层后，回到首页点「投影」「描边」等九个文字按钮。悬停可查全名。样式不占用数字键。详见[图层样式](LAYER-STYLES.md)。
+
+**设置**从右上角的滑杆图标打开。点「返回」或按 Esc 回到之前的搜索位置。
+
+- **常规**：用「面板快捷键」打开或收起控制台。在「快捷栏布局」里选单排或双排；切到单排不会清空第二排。「数字键用途」只影响搜索结果：用 1–9 按可见编号应用，或直接输入数字。小键盘始终输入数字。
+- 用「输入法切换」设置打开、关闭面板时的输入法；「面板主题」可跟随 AE，或固定为浅色、深色。在「切换窗口时」选择自动收起或保持打开。确认选择即保存；只打开页面不改配置。
+- **管理与更新**：刷新索引、编辑译名、导入或导出个人配置、导出日志、检查更新。版本号在右下角。GitHub 图标只打开项目发布页，不安装更新。图标来自 [GitHub Primer Octicons](https://github.com/primer/octicons/blob/main/icons/mark-github-24.svg)。
+
+焦点在页签时，按 ← / → 切页。Tab / Shift+Tab 在可见且可用的项目间移动。下拉框按 Enter 展开或确认，Esc 先取消未确认的选择。Ctrl+F 回到搜索并选中搜索词。搜索页的 Tab 仍切换筛选。
+
+本版通过独立窗口与模拟宿主测试，已核对 AE 2025 的安装文件。未在真实 AE 工程中验证显示和图层操作。
 
 ### 连续操作
 
@@ -19,17 +37,20 @@
 
 - 输入中文、拼音、英文或 matchName。↑↓ 选结果，PgUp / PgDn 翻页，光标留在搜索框；Ctrl+F 选中搜索词。Tab / Shift+Tab 正反切换全部、效果、预设、收藏、最近。
 - 按 Enter 应用高亮项，成功后继续搜索。滚动会把高亮留在可见区；若高亮已在屏幕外，第一次 Enter 只定位，第二次才应用。输入法组词期间不截获确认键。
-- 首页按 1–9 访问第一排，第二排默认 Ctrl+数字，结果默认 Alt+数字并按可见编号执行。保留自定义键位；已有搜索词时在输入框按普通数字仍然输入。
+- 打开首页，第一排第一格默认高亮。按 `Enter` 应用，按一次 `↓` 到第二排同列，`←`、`→` 移动，`↑` 回第一排。方向选择后按 `Esc` 回到输入框。无需先点击即可打字搜索。
+- 在首页按主键盘 `1–9` 直接选第一排；切到搜索或筛选列表后，同一组数字只对应当前完整可见的结果，最多九项，滚动后重新编号。没有结果、编号不存在或正在中文组词时不触发首页。按住数字只执行一次。
+- 在首页短按 `Tab` 切换筛选。按住约 250 毫秒，临时显示最近成功用过的效果或预设，去重并跳过已失效项。两排最多 18 个，隐藏第二排时显示 9 个。按住时可点击、按 `1–9` 选第一排，或用方向键和 `Enter`。松开只恢复原快捷栏和选中位置，不应用、不改绑定。
+- 用小键盘输入数字。没有小键盘时，点击搜索框或按 `Ctrl+F` 可从首位输入数字，例如 `3D`。按 `↑↓` 回到选择；常搜带数字的名称可将「数字键用途」改为「输入数字」。
 - 点击空槽，或按住 Shift 点击已有槽位，进入绑定。已有可见结果时按 Enter 确认，或直接打字另搜。绑定只写槽位，不向图层应用。也可直接拖放结果。
 - Esc 先取消当前操作，再依次返回搜索、清空搜索词、退出筛选、关窗。取消或确认绑定后恢复搜索位置。
 
 ### 性能复测
 
-用 `scripts/run-native-ui-tests.ps1 -Check --search-throughput` 测 1,203 项实库输入，`--preset-throughput` 测合成 10,000 项预设的收窄与回删。两项各预热 6 次、采样 60 次，分别报告同步编辑耗时与消息泵、绘制、GdiFlush 完成耗时。`--search-navigation` 检查所见即所选、空槽绑定、输入法与搜索现场恢复。以上是独立原生窗口测试，不含 AE 宿主及实际显示延时。
+用 `scripts/run-native-ui-tests.ps1 -Background -Check --search-throughput` 测 1,203 项实库输入，`--preset-throughput` 测合成 10,000 项预设的收窄与回删。两项各预热 6 次、采样 60 次，分别报告同步编辑耗时与消息泵、绘制、GdiFlush 完成耗时。`--search-navigation` 检查所见即所选、空槽绑定、输入法与搜索现场恢复。以上是独立原生窗口测试，不含 AE 宿主及实际显示延时。
 
 用 `--continuous-workflow` 检查连续应用、中文组词、队列、脚本回退与焦点，`--owned-combo` 核对下拉选择的事件顺序，`--recent-survives` 验证关闭并重建窗口后的最近记录。测试使用真实 Windows 控件和模拟宿主，不是对用户工程的操作。
 
-工作时可运行 `powershell.exe -NoProfile -File scripts/run-native-ui-tests.ps1 -Background -Check --continuous-workflow`。此模式只接受指定的独立测试，使用从不切到前台的独立窗口环境；未支持的用例或隔离失败直接退出，不回退到当前桌面。系统输入法和实际 AE 工程仍需单独验收。
+退出 AE 后，可用 `--preferences` 检查设置导航、开关、旧配置和写入失败。用 `--home-navigation` 检查首格、两排、长按 Tab、可见编号、松开和失焦。连续操作测试示例： `powershell.exe -NoProfile -File scripts/run-native-ui-tests.ps1 -Background -Check --continuous-workflow`。此模式只接受指定的独立测试，使用从不切到前台的独立窗口环境；未支持的用例或隔离失败直接退出，不回退到当前桌面。系统输入法和实际 AE 工程仍需单独验收。
 
 ## 历史维护说明
 
@@ -123,4 +144,4 @@ node scripts/effect-availability-tests.cjs
 - scripts：构建、测试、源码打包与安全安装脚本。
 - vendor/zlib-inflate、native/src/data：随附第三方来源与许可。vendor/ae-sdk 仅包含获取说明。
 
-本仓库未为自有代码声明开源许可证；上传源码不表示额外授予许可。第三方内容遵循其随附许可。测试版宿主与 UI 验收限制见发布目录的 VERIFICATION.md。
+本仓库未为自有代码声明开源许可证；上传源码不表示额外授予许可。第三方内容遵循其随附许可。测试范围和限制见[发布说明](https://github.com/Deng-pro-mex/xfx-effect-console/releases/tag/effect-console-v1.5.85)。

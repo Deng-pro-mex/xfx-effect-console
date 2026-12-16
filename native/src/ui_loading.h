@@ -17,11 +17,12 @@ inline void paint_loading(HDC dc, int width, int height, const ThemeColors& c,
     g.Clear(loading_color(c.surface));
     g.ScaleTransform(scale, scale);
     const float w = width / scale, h = height / scale;
-    Gdiplus::Pen track(loading_color(c.divider), 2), active(loading_color(c.accent), 2);
+    Gdiplus::Pen track(loading_color(c.divider), kUiIconStroke), active(loading_color(c.accent), kUiIconStroke);
     active.SetStartCap(Gdiplus::LineCapRound); active.SetEndCap(Gdiplus::LineCapRound);
     g.DrawEllipse(&track, 9.0f, 8.0f, 12.0f, 12.0f);
     g.DrawArc(&active, 9.0f, 8.0f, 12.0f, 12.0f, reduced ? -90.0f : static_cast<float>(elapsed % 750) * 360 / 750 - 90, 100.0f);
-    Gdiplus::Font font(kUiFontFamily, static_cast<Gdiplus::REAL>(kUiBodyPixels), Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+    g.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAlias);
+    Gdiplus::Font font(ui_font_family(), static_cast<Gdiplus::REAL>(kUiBodyPixels), Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
     Gdiplus::SolidBrush ink(loading_color(c.text)), rail(loading_color(c.divider)), fill(loading_color(c.accent));
     const auto label = progress ? text + L" " + std::to_wstring(static_cast<int>((std::clamp)(*progress, 0.0, 1.0) * 100)) + L"%" : text;
     Gdiplus::RectF label_rect(29, 5, w-36, h-10); g.DrawString(label.c_str(), -1, &font, label_rect, nullptr, &ink);

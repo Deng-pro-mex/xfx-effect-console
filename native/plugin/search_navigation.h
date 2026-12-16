@@ -19,6 +19,7 @@ void escape_palette(LPARAM flags) {
     if (!g_state || g_state->modal_depth || g_state->applying_item || g_state->search_composing ||
         (flags & (1L << 30))) return;
     guarded_callback([&]() -> LRESULT {
+        if (g_state->home.tab != HomeNavigation::Tab::Up) { end_home_tab(); return 0; }
         if (cancel_slot_interaction()) return 0;
         if (g_state->settings_visible) { reveal_search_page(); return 0; }
         const HWND edit = g_state->search;
@@ -29,6 +30,9 @@ void escape_palette(LPARAM flags) {
             SetFocus(edit);
             SendMessageW(g_state->filter, CB_SETCURSEL, 0, 0);
             populate_results();
+        } else if (g_state->home.navigated) {
+            SetFocus(edit);
+            enter_number_input();
         } else {
             PostMessageW(g_state->window, WM_CLOSE, 0, 0);
         }
@@ -71,6 +75,7 @@ bool result_navigation(WPARAM key, LPARAM flags, bool in_edit) {
     if (key == VK_ESCAPE) { escape_palette(flags); return true; }
     if (g_state->modal_depth || g_state->applying_item || g_state->result_click_pending ||
         g_state->result_drag_armed) return true;
+    if (navigate_home(key, flags)) return true;
     if (key == VK_RETURN) {
         if (!(flags & (1L << 30))) {
             if (g_state->settings_visible) reveal_search_page();
@@ -82,11 +87,13 @@ bool result_navigation(WPARAM key, LPARAM flags, bool in_edit) {
         return true;
     }
     if (key == VK_TAB && !(current_modifiers() & ~MOD_SHIFT)) {
+        if (home_tab_down(flags)) return true;
         if (!(flags & (1L << 30))) cycle_filter();
         return true;
     }
     if ((key == 'F' || key == 'A') && current_modifiers() == MOD_CONTROL) {
         reveal_search_page();
+        if (key == 'F') enter_number_input();
         SendMessageW(g_state->search, EM_SETSEL, 0, -1);
         return true;
     }
@@ -95,10 +102,10 @@ bool result_navigation(WPARAM key, LPARAM flags, bool in_edit) {
     if (g_state->settings_visible) { reveal_search_page(); return true; }
     protect_result_selection();
     const HWND list = g_state->results;
-    if (shortcut_list_mode()) {
-        if (in_edit && key == VK_DOWN) { SetFocus(list); return true; }
-        if (!in_edit && key == VK_UP) { SetFocus(g_state->search); return true; }
-        return false;
+    if (shortcut_list_mode()) return true;
+    if (g_state->home.text_entry) {
+        leave_number_input();
+        set_status(kResultHelp);
     }
     // Keep the caret/IME in the EDIT. Typing after an arrow refines the query.
     const auto count = SendMessageW(list, LB_GETCOUNT, 0, 0);

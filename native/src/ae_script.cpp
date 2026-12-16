@@ -177,26 +177,87 @@ std::string script_apply_effect(const std::string& match_name) {
         })JS");
 }
 
-std::string script_apply_layer_style(const std::string& match_name) {
+std::string script_apply_layer_style(const std::string& match_name,
+                                    const StyleTarget& target, bool recover_handoff) {
     const auto* style = find_layer_style(match_name);
     if (!style) return wrap_script("        throw new Error(\"未知图层样式标识\");");
+    std::string ids;
+    for (const auto id : target.layer_ids) {
+        if (!ids.empty()) ids += ",";
+        ids += std::to_string(id);
+    }
     return wrap_script("        var styleId = " + js_string(std::string_view(style->match_name)) +
-        "; var commandId = " + std::to_string(style->command_id) + R"JS(;
+        "; var commandId = " + std::to_string(style->command_id) +
+        "; var expectedComp = " + std::to_string(target.comp_id) + ", expected = [" + ids +
+        "], recoverHandoff = " + (recover_handoff ? "true" : "false") + R"JS(;
         var comp = activeComp();
-        var layers = selectedLayers(comp);
-        var selection = [], previousViewer = app.activeViewer;
-        for (var n = 1; n <= comp.numLayers; ++n) {
-            var originalLayer = comp.layer(n);
-            selection.push({layer: originalLayer, selected: !!originalLayer.selected});
+        var changed = "合成或选层已变化，请在时间线重新选中目标图层后再点样式";
+        if (expectedComp && comp.id !== expectedComp) throw new Error(changed);
+        var layers = [], selection = [], previousViewer = app.activeViewer, touchedViewer = false;
+        var viewerReady = false, recovered = false;
+        var live = comp.selectedLayers, n, k;
+        for (n = 0; n < live.length; ++n) layers.push(live[n]);
+        // A panel focus change can leave the collection empty for a frame.
+        if (!layers.length) {
+            for (n = 1; n <= comp.numLayers; ++n) {
+                var candidate = comp.layer(n);
+                if (candidate.selected) layers.push(candidate);
+            }
         }
+        for (n = 0; n < layers.length; ++n) selection.push(layers[n]);
+        if (!layers.length) {
+            // Timeline property focus can be the only live selection. Never use
+            // a property from another composition, or add to explicit targets.
+            var props = comp.selectedProperties || [], owners = {};
+            for (n = 0; n < props.length; ++n) {
+                var prop = props[n];
+                var owner = prop.propertyDepth > 0 ? prop.propertyGroup(prop.propertyDepth) : null;
+                if (owner && owner.containingComp === comp && !owners[owner.index]) {
+                    owners[owner.index] = true;
+                    layers.push(owner);
+                }
+            }
+        }
+        if (expected.length) {
+            var wanted = {};
+            for (n = 0; n < expected.length; ++n) wanted[expected[n]] = true;
+            if (!layers.length && recoverHandoff) {
+                recovered = true;
+                // Only this click, this composition, and every original layer ID.
+                var byId = {};
+                for (n = 1; n <= comp.numLayers; ++n) {
+                    var current = comp.layer(n);
+                    if (wanted[current.id]) byId[current.id] = current;
+                }
+                for (n = 0; n < expected.length; ++n) {
+                    var original = byId[expected[n]];
+                    if (!original) throw new Error(changed);
+                    layers.push(original); selection.push(original);
+                }
+            }
+            if (layers.length !== expected.length) throw new Error(changed);
+            for (n = 0; n < layers.length; ++n) {
+                if (!wanted[layers[n].id]) throw new Error(changed);
+                wanted[layers[n].id] = false;
+            }
+        }
+        if (!layers.length) throw new Error("请先在 AE 时间线选中图层，再点样式");
         function clearSelection() {
-            for (var k = 1; k <= comp.numLayers; ++k) comp.layer(k).selected = false;
+            // Make a copy before mutation: some hosts return a live collection.
+            var selected = comp.selectedLayers, clear = [];
+            for (var j = 0; j < selected.length; ++j) clear.push(selected[j]);
+            for (j = 0; j < clear.length; ++j) clear[j].selected = false;
         }
         function styleGroup(layer) {
             var styles = layer.property("ADBE Layer Styles");
             if (styles && styles.canSetEnabled && !styles.enabled)
                 throw new Error("图层样式总开关已关闭，请先在 AE 中启用，避免同时启用其他样式");
             return styles ? styles.property(styleId) : null;
+        }
+        function requireCompViewer() {
+            if (app.project.activeItem !== comp || !app.activeViewer ||
+                app.activeViewer.type !== ViewerType.VIEWER_COMPOSITION)
+                throw new Error("请先激活目标合成查看器，再点样式");
         }
         beginUndo("效果控制台 添加图层样式");
         try {
@@ -210,15 +271,26 @@ std::string script_apply_layer_style(const std::string& match_name) {
                     // AE exposes uncreated styles as hidden property groups.
                     // Only a group with canSetEnabled can be enabled directly.
                     if (!group.canSetEnabled) {
+                        // Opening a viewer may discard/reset selection. Activate it
+                        // first, then isolate and verify the one menu recipient.
+                        if (!viewerReady) {
+                            touchedViewer = true;
+                            var viewer = comp.openInViewer();
+                            // Some AE builds return undefined after a successful open.
+                            // A null viewer or an explicit refusal is not a success.
+                            if (viewer === null || (viewer && typeof viewer.setActive === "function" &&
+                                viewer.setActive() === false))
+                                throw new Error("无法激活目标合成查看器，未执行样式菜单");
+                            viewerReady = true;
+                        }
+                        requireCompViewer();
                         clearSelection();
                         layer.selected = true;
-                        var viewer = comp.openInViewer();
-                        if (viewer && typeof viewer.setActive === "function") viewer.setActive();
-                        // Some AE releases return undefined from openInViewer.
-                        // Confirm actual host state rather than its return value.
-                        if (app.project.activeItem !== comp || !app.activeViewer ||
-                            app.activeViewer.type !== ViewerType.VIEWER_COMPOSITION)
-                            throw new Error("无法激活目标合成查看器，未执行样式菜单");
+                        var target = comp.selectedLayers;
+                        if (target.length !== 1 || target[0].index !== layer.index ||
+                            (layer.id !== undefined && target[0].id !== layer.id))
+                            throw new Error("无法单独选中该图层，未执行样式菜单");
+                        requireCompViewer(); // changing the selection can also change focus
                         app.executeCommand(commandId);
                         // Menu actions can invalidate property references.
                         group = styleGroup(layer);
@@ -232,15 +304,18 @@ std::string script_apply_layer_style(const std::string& match_name) {
                 }
             }
         } finally {
-            // Restore the complete original selection, including unselected
-            // layers, on both success and partial/menu/property failures.
-            for (var k = 0; k < selection.length; ++k) {
-                try { selection[k].layer.selected = selection[k].selected; }
-                catch (selectionError) { problem(selectionError, "恢复图层选择失败: "); }
-            }
-            if (previousViewer && typeof previousViewer.setActive === "function") {
-                try { previousViewer.setActive(); }
-                catch (viewerError) { problem(viewerError, "恢复查看器失败: "); }
+            if (touchedViewer || recovered) {
+                // Restoring focus can itself clear selection. Restore layers LAST.
+                if (touchedViewer && previousViewer && typeof previousViewer.setActive === "function") {
+                    try { previousViewer.setActive(); }
+                    catch (viewerError) { problem(viewerError, "恢复查看器失败: "); }
+                }
+                try { clearSelection(); }
+                catch (clearError) { problem(clearError, "清理临时选择失败: "); }
+                for (k = 0; k < selection.length; ++k) {
+                    try { selection[k].selected = true; }
+                    catch (selectionError) { problem(selectionError, "恢复图层选择失败: "); }
+                }
             }
         })JS");
 }

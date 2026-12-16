@@ -54,6 +54,9 @@ int main() {
     }
     style_export << "\n]\n";
     out << "];\nconst unknownStyleScript = " << quote_js(xfx::script_apply_layer_style("unknown;injected=true")) << ";\n";
+    const xfx::StyleTarget target{42, {103, 101}};
+    out << "const boundStyle = " << quote_js(xfx::script_apply_layer_style("frameFX/enabled", target, true)) << ";\n";
+    out << "const lateStyle = " << quote_js(xfx::script_apply_layer_style("frameFX/enabled", target)) << ";\n";
     out << "const scripts = {\n"
         << "effect: " << quote_js(xfx::script_apply_effect("ADBE Gaussian Blur 2")) << ",\n"
         << "effectEmpty: " << quote_js(xfx::script_apply_effect("")) << ",\n"
@@ -101,11 +104,19 @@ function host(options = {}) {
             this.time = 3.75;
             this._layers = [];
         }
-        get selectedLayers() { return this._layers.filter(layer => layer.selected); }
+        get selectedLayers() {
+            if (options.emptyRead) { options.emptyRead=false; return []; }
+            return this._layers.filter(layer => layer.selected);
+        }
+        get selectedProperties() {
+            return (options.properties || []).map(index=>({propertyDepth:2, propertyGroup:n=>n===2 ? this.layer(index) : null}));
+        }
         get numLayers() { return this._layers.length; }
         layer(index) { return this._layers[index - 1]; }
         openInViewer() { state.viewer++; if (options.viewerError) throw Error('viewer failed');
-            return options.undefinedViewerReturn ? undefined : {setActive(){}}; }
+            if (options.viewerDrops) this._layers.forEach(layer=>layer.selected=false);
+            if (options.nullViewer) return null;
+            return options.undefinedViewerReturn ? undefined : {setActive(){return !options.refuseActivation;}}; }
         saveFrameToPng(time, file) {
             state.captures.push({time, path: file.fsName});
             if (options.captureError) throw Error(options.captureError);
@@ -148,7 +159,7 @@ function host(options = {}) {
     }
     const selection = options.selection || [true, true];
     comp._layers = selection.map((selected, index) => ({
-        name: '图层 ' + (index + 1), index: index + 1, selected,
+        name: '图层 ' + (index + 1), index: index + 1, id: 101 + index, containingComp: comp, selected,
         locked: options.lockedLayer === index + 1,
         effects: [], presets: [],
         property(name) {
@@ -179,6 +190,21 @@ function host(options = {}) {
             if (options.changeSelection) comp._layers.forEach(layer => layer.selected = true);
         },
     }));
+    comp.id = options.compId || 42;
+    if (options.foreignOwner) comp._layers[1].containingComp = new CompItem();
+    if (options.redirectSelection) {
+        let selected=true;
+        Object.defineProperty(comp._layers[0],'selected',{get:()=>selected, set:value=>{
+            if (value && state.viewer) {comp._layers[1].selected=true;selected=false;} else selected=value;
+        }});
+    }
+    if (options.loseViewerOnSelect) {
+        let selected=true;
+        Object.defineProperty(comp._layers[0], 'selected', {get:()=>selected, set:value=>{
+            selected=value;
+            if (value && state.viewer) context.app.activeViewer.type = 2;
+        }});
+    }
     comp._layers.forEach(layer => { if (options.nonAVLayer !== layer.index) Object.setPrototypeOf(layer, AVLayer.prototype); });
     const project = {
         activeItem: options.noComp ? {} : comp,
@@ -202,7 +228,9 @@ function host(options = {}) {
         }},
         app: {
             project: options.noProject ? null : project,
-            activeViewer: options.noActiveViewer ? null : {type: options.wrongViewer ? 2 : 1, setActive(){}},
+            activeViewer: options.noActiveViewer ? null : {type: options.wrongViewer ? 2 : 1, setActive(){
+                if(options.restoreDrops) comp._layers.forEach(layer=>layer.selected=false);
+            }},
             effects: Object.hasOwn(options, 'registeredEffects') ? options.registeredEffects : [
                 {matchName: 'ADBE Gaussian Blur 2', displayName: 'Gaussian Blur', category: 'Blur'},
                 {matchName: 'ADBE ";injected=true;//\n\t\x01中文\u2028', displayName: 'Hostile quoted ID', category: 'Vendor'},
@@ -292,7 +320,8 @@ test('disabled parent style group refuses without touching menu or child paramet
 test('style command that silently does nothing is not reported as success',()=>{
     const r=run(styleScripts[0].script,{styleCommandNoop:true});errorStatus(r);balanced(r);assert.equal(r.value.startsWith('OK'),false);
 });
-for(const options of [{wrongViewer:true},{noActiveViewer:true},{viewerError:true}]) {
+for(const options of [{wrongViewer:true},{noActiveViewer:true},{viewerError:true},
+                      {nullViewer:true},{refuseActivation:true},{loseViewerOnSelect:true}]) {
     test('style refuses unverified comp viewer before command '+JSON.stringify(options),()=>{
         const r=run(styleScripts[0].script,options);errorStatus(r);balanced(r);assert.equal(r.state.styleCommands.length,0);
         assert.deepEqual(r.comp._layers.map(layer=>layer.selected),[true,true]);
@@ -304,6 +333,64 @@ test('undefined openInViewer return is accepted only with verified actual compos
 test('style never changes selection if undo group cannot begin',()=>{
     const r=run(styleScripts[0].script,{beginError:true,selection:[true,false]});errorStatus(r);balanced(r,0);
     assert.equal(r.state.styleCommands.length,0);assert.deepEqual(r.comp._layers.map(layer=>layer.selected),[true,false]);
+});
+
+for(const style of styleScripts) {
+    test('style survives viewer resetting the selection: '+style.id,()=>{
+        const selection=[false,true,false,true];
+        const r=run(style.script,{selection,viewerDrops:true,changeSelection:true,restoreDrops:true});
+        assert.equal(r.value,'OK\t2'); balanced(r);
+        assert.deepEqual(r.state.styleCommands.map(c=>c.selection),[[2],[4]]);
+        assert.deepEqual(r.comp._layers.map(l=>l.selected),selection);
+    });
+}
+test('an empty selection cache can be recovered from actual selected flags',()=>{
+    const r=run(styleScripts[0].script,{selection:[false,true],emptyRead:true});
+    assert.equal(r.value,'OK\t1');assert.deepEqual(r.state.styleCommands.map(c=>c.selection),[[2]]);
+});
+test('use only selected property owners in the same comp, deduplicated',()=>{
+    const r=run(styleScripts[2].script,{selection:[false,false,false],properties:[3,3,2]});
+    assert.equal(r.value,'OK\t2');assert.deepEqual(r.state.styleCommands.map(c=>c.selection),[[3],[2]]);
+    assert.deepEqual(r.comp._layers.map(l=>l.selected),[false,false,false]);
+});
+test('a real layer selection takes precedence over property focus',()=>{
+    const r=run(styleScripts[3].script,{selection:[true,false],properties:[2]});
+    assert.equal(r.value,'OK\t1');assert.deepEqual(r.state.styleCommands.map(c=>c.selection),[[1]]);
+});
+test('no selection gives guidance without opening a viewer or undo group',()=>{
+    const r=run(styleScripts[0].script,{selection:[false,false]});
+    errorStatus(r);balanced(r,0);assert.equal(r.state.viewer,0);assert.match(r.value,/时间线/);
+});
+test('never execute a menu if AE refuses the requested layer selection',()=>{
+    const r=run(styleScripts[0].script,{selection:[true,false],redirectSelection:true});
+    errorStatus(r);assert.equal(r.state.styleCommands.length,0);balanced(r);
+});
+test('already-enabled styles never steal viewer focus or clear selections',()=>{
+    const id=styleScripts[0].id;
+    const r=run(styleScripts[0].script,{selection:[true],existingStyles:{1:{[id]:true}},restoreDrops:true});
+    assert.equal(r.state.viewer,0);assert.equal(r.comp._layers[0].selected,true);
+});
+
+test('verified native click repairs a lost handoff selection by id, not by position',()=>{
+    const r=run(boundStyle,{selection:[false,false,false]});
+    assert.equal(r.value,'OK\t2');assert.deepEqual(r.state.styleCommands.map(c=>c.selection),[[3],[1]]);
+    assert.deepEqual(r.comp._layers.map(l=>l.selected),[true,false,true]);
+});
+test('a changed composition, missing layer, changed selection or late retry never redirects a style',()=>{
+    for(const [script,options] of [[boundStyle,{selection:[false,true,false]}],
+            [boundStyle,{selection:[true,false,true],compId:80}], [boundStyle,{selection:[false,false]}],
+            [lateStyle,{selection:[false,false,false]}]]) {
+        const r=run(script,options);errorStatus(r);balanced(r,0);assert.equal(r.state.styleCommands.length,0);
+        assert.deepEqual(r.comp._layers.map(l=>l.selected),options.selection);
+    }
+});
+test('an unchanged set remains valid after reordering and a slow handoff',()=>{
+    const r=run(lateStyle,{selection:[true,false,true]});
+    assert.equal(r.value,'OK\t2');assert.deepEqual(r.state.styleCommands.map(c=>c.selection),[[1],[3]]);
+});
+test('a property from an unrelated comp is not a layer selection',()=>{
+    const r=run(styleScripts[0].script,{selection:[false,false],properties:[2],foreignOwner:true});
+    errorStatus(r);balanced(r,0);assert.equal(r.state.styleCommands.length,0);
 });
 
 test('effect applies matchName once to both selected layers with one undo group', () => {

@@ -90,7 +90,7 @@ static RECT combo_text_ink_bounds(HWND combo, const InputPaintSample& sample) {
     const auto selection=SendMessageW(combo,CB_GETCURSEL,0,0);
     if(selection>=0)SendMessageW(combo,CB_GETLBTEXT,selection,reinterpret_cast<LPARAM>(label));
     HDC metrics_dc=GetDC(combo);const auto previous_font=SelectObject(metrics_dc,g_state->font);
-    const auto content=combo_face_content(metrics_dc,client,GetDpiForWindow(combo),label);
+    const auto content=combo_face_content(metrics_dc,client,GetDpiForWindow(combo),label,combo!=g_state->filter);
     SelectObject(metrics_dc,previous_font);ReleaseDC(combo,metrics_dc);
     // Use a broad solid-core band instead of requiring a particular ClearType
     // channel to land within three levels. Some font/host combinations never
@@ -183,14 +183,11 @@ static void check_combo_target_sizes() {
     const auto capture = child_rect_in_parent(g_state->window, g_state->capture);
     assert(filter.top == capture.top && filter.bottom == capture.bottom);
     const auto theme = child_rect_in_parent(g_state->window, g_state->light_theme);
-    if (theme.bottom - theme.top != MulDiv(28, dpi, 96))
+    const int target = 30 * dpi / 96; // match integral control bounds at fractional scaling
+    if (theme.bottom - theme.top != target)
         std::wcerr << L"Theme ComboBox actual height=" << theme.bottom - theme.top <<
-            L" target=" << MulDiv(28, dpi, 96) << L" dpi=" << dpi << L"\n";
-    assert(theme.bottom - theme.top == MulDiv(28, dpi, 96));
-    RECT client{}; GetClientRect(g_state->window, &client);
-    const bool narrow = MulDiv(client.right, 96, dpi) < 440;
-    // Every settings row uses the same 28px control height, so the two appearance
-    // dropdowns must come out the same size.
+            L" target=" << target << L" dpi=" << dpi << L"\n";
+    assert(theme.bottom - theme.top == target);
     const auto ime = child_rect_in_parent(g_state->window, g_state->ime_mode_combo);
     assert(ime.bottom - ime.top == theme.bottom - theme.top);
 }
@@ -199,6 +196,7 @@ static void check_combo_geometry(const fs::path& artifact_directory = {}) {
     combo_geometry_diagnostic_directory = artifact_directory;
     const HWND original_focus = GetFocus();
     const bool originally_expanded = g_state->settings_visible;
+    if (originally_expanded) { SendMessageW(g_state->window, WM_COMMAND, kPreferencesId, 0); pump(); }
     const LRESULT selection = SendMessageW(g_state->filter, CB_GETCURSEL, 0, 0);
     SetFocus(g_state->search);
     check_combo_owner_draw_coordinates(g_state->filter);
@@ -227,7 +225,7 @@ static void check_combo_geometry(const fs::path& artifact_directory = {}) {
     }
     SendMessageW(g_state->filter, CB_SETCURSEL, selection, 0);
     populate_results();
-    if (!originally_expanded) { SendMessageW(g_state->window, WM_COMMAND, kPreferencesId, 0); pump(); }
+    SendMessageW(g_state->window, WM_COMMAND, kPreferencesId, 0); pump();
     check_combo_owner_draw_coordinates(g_state->light_theme);
     check_combo_target_sizes();
     RECT window{}; GetWindowRect(g_state->window, &window);

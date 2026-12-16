@@ -38,14 +38,19 @@ static void check_slot_workflow() {
     g_state->slot_undo={};g_test_settings_path=path.parent_path();
     interaction_require(!commit_slot_edit(9,L"ADBE Glo2",L"failed",L"test"),"slot save unexpectedly replaced a directory");
     interaction_require(g_state->settings.slots==prior.slots && g_state->settings.slot_labels==prior.slot_labels && g_state->slot_undo.target<0,"failed save published a binding or undo");
-    assert(ensure_settings_controls(g_state->window)); // failure rollback must exercise real hidden controls
+    SendMessageW(g_state->window, WM_COMMAND, kPreferencesId, 0);
+    assert(IsWindowVisible(g_state->ime_mode_combo));
     const auto mode=g_state->settings.ime_mode;
     SendMessageW(g_state->ime_mode_combo,CB_SETCURSEL,(static_cast<int>(mode)+1)%4,0);
     SendMessageW(g_state->window,WM_COMMAND,MAKEWPARAM(kImeModeId,CBN_SELCHANGE),reinterpret_cast<LPARAM>(g_state->ime_mode_combo));
     interaction_require(g_state->settings.ime_mode==mode && SendMessageW(g_state->ime_mode_combo,CB_GETCURSEL,0,0)==static_cast<int>(mode),"failed IME save changed model or control");
     SendMessageW(g_state->slot_row_key,CB_SETCURSEL,0,0);
     SendMessageW(g_state->window,WM_COMMAND,MAKEWPARAM(kSlotRowKeyId,CBN_SELCHANGE),reinterpret_cast<LPARAM>(g_state->slot_row_key));
-    interaction_require(g_state->settings.show_slot_row==prior.show_slot_row && SendMessageW(g_state->slot_row_key,CB_GETCURSEL,0,0)==modifier_combo_index(prior.slot_row_modifier),"failed shortcut save changed model or control");
+    interaction_require(g_state->settings.show_slot_row==prior.show_slot_row && SendMessageW(g_state->slot_row_key,CB_GETCURSEL,0,0)==prior.show_slot_row,"failed shortcut save changed model or control");
+    SendMessageW(g_state->result_digit_key,CB_SETCURSEL,!prior.result_digit_shortcut,0);
+    SendMessageW(g_state->window,WM_COMMAND,MAKEWPARAM(kResultDigitKeyId,CBN_SELCHANGE),reinterpret_cast<LPARAM>(g_state->result_digit_key));
+    interaction_require(g_state->settings==prior && SendMessageW(g_state->result_digit_key,CB_GETCURSEL,0,0)==prior.result_digit_shortcut,"failed result toggle did not roll back");
+    SendMessageW(g_state->window, WM_COMMAND, kPreferencesId, 0);
     auto imported=prior;imported.result_digit_modifier=L"Alt";imported.slot_row_modifier=L"Ctrl";
     imported.slots[0]=L"ADBE Glo2";imported.hotkey=L"Ctrl+Alt+Shift+F21";
     bool failed=false;try{apply_imported_settings(imported);}catch(const std::exception&){failed=true;}

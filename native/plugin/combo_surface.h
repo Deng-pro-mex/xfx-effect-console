@@ -40,7 +40,9 @@ void close(HWND popup,bool commit,bool notifications=true) {
     if(IsWindow(combo))InvalidateRect(combo,nullptr,FALSE);
 }
 void select(State& s,int index) {
-    s.selected=(std::max)(0,(std::min)(index,static_cast<int>(s.labels.size())-1));
+    const auto last = static_cast<int>(s.labels.size()) - 1;
+    index = (std::max)(0, (std::min)(index, last));
+    s.selected = index;
     if(s.selected<s.top)s.top=s.selected;
     if(s.selected>=s.top+s.rows)s.top=s.selected-s.rows+1;
     InvalidateRect(s.window,nullptr,FALSE);
@@ -55,15 +57,14 @@ void paint(State& s,HDC dc) {
     RECT box{};GetClientRect(s.window,&box);
     FillRect(dc,&box,g_state->input_brush);
     xfx::paint_round_rect(dc,box,colors().input,static_cast<float>(ui_px(6)),colors().divider);
-    const int saved=SaveDC(dc);SelectObject(dc,g_state->font);SetBkMode(dc,TRANSPARENT);
+    const int saved=SaveDC(dc);
     for(int visible=0;visible<s.rows;++visible) {
         const int index=s.top+visible;if(index>=static_cast<int>(s.labels.size()))break;
         RECT row{s.padding,s.padding+visible*s.row_height,box.right-s.padding,s.padding+(visible+1)*s.row_height};
         const bool selected=index==s.selected;
         if(selected)xfx::paint_round_rect(dc,row,colors().selected,static_cast<float>(ui_px(4)),std::nullopt);
         row.left+=ui_px(8);row.right-=ui_px(10);
-        SetTextColor(dc,selected?colors().selected_text:colors().text);
-        DrawTextW(dc,s.labels[index].c_str(),-1,&row,DT_LEFT|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS|DT_NOPREFIX);
+        panel_label(dc, s.labels[index].c_str(), row, selected ? colors().selected_text : colors().text);
     }
     // Quiet scroll thumb, not a system-white nonclient scrollbar.
     if(s.labels.size()>static_cast<size_t>(s.rows)) {
@@ -117,12 +118,14 @@ LRESULT CALLBACK proc(HWND hwnd,UINT message,WPARAM wp,LPARAM lp) {
     }
     case WM_LBUTTONDOWN:case WM_RBUTTONDOWN: {
         const int row=hit(*s,{GET_X_LPARAM(lp),GET_Y_LPARAM(lp)});
-        if(row<0){close(hwnd,false);return 0;}s->pressed=true;select(*s,row);return 0;
+        if(row<0){close(hwnd,false);return 0;}
+        s->pressed = true; select(*s,row);
+        return 0;
     }
     case WM_LBUTTONUP: {
         const int row=hit(*s,{GET_X_LPARAM(lp),GET_Y_LPARAM(lp)});
         // Opening mouse-up outside the popup must not immediately close it.
-        if(row>=0){select(*s,row);close(hwnd,true);}else if(s->pressed)close(hwnd,false);return 0;
+        if(row>=0 && s->pressed){select(*s,row);close(hwnd,true);}else if(s->pressed)close(hwnd,false);return 0;
     }
     case WM_MOUSEWHEEL: {
         s->wheel+=GET_WHEEL_DELTA_WPARAM(wp);
@@ -143,8 +146,9 @@ bool open(HWND combo) {
     auto s=std::make_unique<State>();s->combo=combo;
     const int count=static_cast<int>(SendMessageW(combo,CB_GETCOUNT,0,0));if(count<=0)return false;
     for(int i=0;i<count;++i) {
-        const int length=static_cast<int>(SendMessageW(combo,CB_GETLBTEXTLEN,i,0));if(length<0 || length>32768)return false;
-        std::wstring label(static_cast<size_t>(length)+1,L'\0');SendMessageW(combo,CB_GETLBTEXT,i,reinterpret_cast<LPARAM>(label.data()));label.resize(length);s->labels.push_back(std::move(label));
+        auto label = combo_item_text(combo, i);
+        if (label.empty()) return false;
+        s->labels.push_back(std::move(label));
     }
     s->opened_selection=static_cast<int>(SendMessageW(combo,CB_GETCURSEL,0,0));
     s->selected=(std::max)(0,s->opened_selection);

@@ -315,6 +315,9 @@ static void check_button_hover(HWND button) {
 #include "search_navigation_checks.h"
 #include "performance_hotpath_checks.h"
 #include "continuous_workflow_checks.h"
+#include "style_console_checks.h"
+#include "preferences_checks.h"
+#include "home_navigation_checks.h"
 
 // Drive only the reference window's real common-file dialog. Poll for readiness,
 // not a fixed sleep; retain a deadline even after submission so validation errors
@@ -323,10 +326,13 @@ static void check_button_hover(HWND button) {
 
 // The IME option is a dropdown; drive it the way a user would.
 static void select_ime_mode(xfx::ImeMode mode) {
-    assert(ensure_settings_controls(g_state->window)); // this fixture explicitly uses hidden settings UI
+    const bool open = g_state->settings_visible;
+    if (!open) SendMessageW(g_state->window, WM_COMMAND, kPreferencesId, 0);
+    assert(IsWindowVisible(g_state->ime_mode_combo));
     SendMessageW(g_state->ime_mode_combo, CB_SETCURSEL, static_cast<int>(mode), 0);
     SendMessageW(g_state->window, WM_COMMAND,
         MAKEWPARAM(kImeModeId, CBN_SELCHANGE), reinterpret_cast<LPARAM>(g_state->ime_mode_combo));
+    if (!open) SendMessageW(g_state->window, WM_COMMAND, kPreferencesId, 0);
     pump();
 }
 
@@ -338,6 +344,12 @@ static int background_fixture(int argc, wchar_t** argv) {
     static const std::wstring allowed[] = {
         L"--alt-digit-without-keyboard-state", L"--search-typing-feedback", L"--slot-row-all-ways",
         L"--continuous-workflow", L"--search-navigation", L"--tab-cycles-all-filters",
+        L"--home-navigation", L"--drag-regression", L"--digit-regression", L"--slot-workflow",
+        L"--strip-toggle", L"--keyboard-row-bind", L"--slot-row-menu",
+        L"--style-console", L"--update-button", L"--update-settings",
+        L"--preferences", L"--shortcuts", L"--shortcut-choice-roundtrip", L"--settings-hints-visible",
+        L"--close-keeps-strip", L"--owned-combo", L"--settings-bool-roundtrip",
+        L"--filter-surface", L"--hotpath-surfaces",
         L"--esc-clears-before-closing", L"--slot-row-alt-fires", L"--slot-row-click-bind",
         L"--apply-keeps-palette-open", L"--recent-survives", L"--idle-handoff",
         L"--apply-lifecycle", L"--native-apply-no-scripting", L"--apply-script-shape",
@@ -561,13 +573,15 @@ int wmain(int argc, wchar_t** argv) {
     assert(g_state->initial_frame_painted && g_test_window_paint_count > 0);
     assert(visible_children_with_pending_paint(g_state->window) == 0);
     assert(g_test_initial_background_color == colors().background);
-    const auto regression_artifacts = argc > 1 ? fs::path(argv[1]).parent_path() : fs::path{};
+    const auto regression_artifacts = argc > 1 && std::wstring_view(argv[1]) == L"--background"
+        ? fs::current_path() : argc > 1 ? fs::path(argv[1]).parent_path() : fs::path{};
     if (argc > 2) {
         const std::wstring check = argv[2];
         // Run gesture scenarios away from the physical pointer. Simulate modifiers explicitly.
         if (check == L"--acceptance" ||
             check == L"--first-apply-no-error" ||
             check == L"--drag-cleanup" ||
+            check == L"--drag-regression" ||
             check == L"--slot-row-alt-fires" ||
             check == L"--slot-row-click-bind" ||
             check == L"--alt-digit-without-keyboard-state" ||
@@ -585,6 +599,9 @@ int wmain(int argc, wchar_t** argv) {
         if(check==L"--hotpath-surfaces")check_reused_hotpath_surfaces();
         else if(check==L"--idle-handoff")check_apply_idle_handoff();
         else if(check==L"--continuous-workflow") check_continuous_workflow();
+        else if(check==L"--style-console") check_style_console(regression_artifacts);
+        else if(check==L"--preferences") check_preferences(regression_artifacts);
+        else if(check==L"--home-navigation") check_home_navigation(real_ui_update_catalog, regression_artifacts);
         else if (check == L"--ui-update-regression") ui_update_checks::check_real_catalog(real_ui_update_catalog);
         else if (check == L"--search-throughput") search_checks::profile_input(real_ui_update_catalog);
         else if (check == L"--preset-throughput") search_checks::profile_presets();
@@ -636,39 +653,25 @@ int wmain(int argc, wchar_t** argv) {
         else if (check == L"--ime-pending-restore") check_ime_pending_restore();
         else if (check == L"--apply-click") check_result_click_is_deferred();
         else if (check == L"--shortcuts") {
-            // Dropdown option count, conflict annotation, wheel immunity.
+            // Independent switches, persisted state, wheel immunity.
             show_console();
             SendMessageW(g_state->window, WM_COMMAND, kPreferencesId, 0);
             pump_for(260);
             const auto count = SendMessageW(g_state->slot_row_key, CB_GETCOUNT, 0, 0);
-            assert(count == 6);
-            // Selecting Ctrl for the strip must be accepted and persisted.
-            SendMessageW(g_state->slot_row_key, CB_SETCURSEL, 2, 0);
-            SendMessageW(g_state->window, WM_COMMAND,
-                MAKEWPARAM(kSlotRowKeyId, CBN_SELCHANGE), reinterpret_cast<LPARAM>(g_state->slot_row_key));
-            pump();
-            assert(g_state->settings.show_slot_row && g_state->settings.slot_row_modifier == L"Ctrl");
-            // Choosing the same Ctrl for the digit group must be rejected as a conflict.
+            assert(count == 2 && SendMessageW(g_state->result_digit_key, CB_GETCOUNT, 0, 0) == 2);
             const auto previous = g_state->settings;
-            const auto previous_digit = SendMessageW(g_state->result_digit_key, CB_GETCURSEL, 0, 0);
-            assert(previous.result_digit_shortcut && previous.result_digit_modifier == L"Alt");
-            SendMessageW(g_state->result_digit_key, CB_SETCURSEL, 2, 0);
-            SendMessageW(g_state->window, WM_COMMAND,
-                MAKEWPARAM(kResultDigitKeyId, CBN_SELCHANGE), reinterpret_cast<LPARAM>(g_state->result_digit_key));
-            pump();
-            // Rejected: the digit group keeps its previous modifier instead of taking Ctrl.
-            assert(g_state->settings == previous);
-            assert(SendMessageW(g_state->result_digit_key, CB_GETCURSEL, 0, 0) == previous_digit);
-            assert(xfx::SettingsStore::load(g_test_settings_path) == previous);
-            // The conflicting label must be annotated in the other dropdown.
-            wchar_t label[128]{};
-            SendMessageW(g_state->result_digit_key, CB_GETLBTEXT, 2, reinterpret_cast<LPARAM>(label));
-            assert(std::wstring(label).find(L"已被另一组使用") != std::wstring::npos);
+            const HWND combo = g_state->result_digit_key;
+            SendMessageW(combo, CB_SETCURSEL, 0, 0);
+            SendMessageW(g_state->window, WM_COMMAND, MAKEWPARAM(kResultDigitKeyId, CBN_SELCHANGE), reinterpret_cast<LPARAM>(combo));
+            assert(!g_state->settings.result_digit_shortcut && g_state->settings.show_slot_row);
+            assert(xfx::SettingsStore::load(g_test_settings_path) == g_state->settings);
+            assert(g_state->settings.row_slots == previous.row_slots && g_state->settings.slots == previous.slots);
+            assert(g_state->settings.result_digit_modifier == previous.result_digit_modifier);
             // A wheel over a closed dropdown must not change the selection.
             const auto before = SendMessageW(g_state->slot_row_key, CB_GETCURSEL, 0, 0);
             SendMessageW(g_state->slot_row_key, WM_MOUSEWHEEL, MAKEWPARAM(0, -WHEEL_DELTA), 0);
             assert(SendMessageW(g_state->slot_row_key, CB_GETCURSEL, 0, 0) == before);
-            std::cout << "PASS shortcut dropdowns: 6 options, conflict annotated and rejected, wheel inert\n";
+            std::cout << "PASS search digit switch, saved bindings and wheel immunity\n";
             death_hook(nullptr, reinterpret_cast<AEGP_DeathRefcon>(g_state));
             return 0;
         }
@@ -1148,7 +1151,7 @@ int wmain(int argc, wchar_t** argv) {
                       << " expected~=" << expected_rows_height << "\n";
             // The list may be taller than its rows only while the strip is hidden; with the
             // strip on, the list must not reserve the empty band.
-            assert(list_height <= static_cast<int>(8 * kResultHeight * scale) + 8);
+            assert(list_height <= static_cast<int>(9 * kResultHeight * scale) + 8);
 
             // A term that matches nothing must shrink to the minimum, not keep the band.
             SetWindowTextW(g_state->search, L"zzzzzzzz");
@@ -1221,13 +1224,15 @@ int wmain(int argc, wchar_t** argv) {
             g_test_keyboard_modifiers = MOD_ALT;
             SetFocus(g_state->results);
             SendMessageW(g_state->results, WM_SYSKEYDOWN, '7', 0);
+            assert(g_state->replacement_slot == -1 && g_pending_applies.empty());
+            SendMessageW(g_state->slot_row_buttons[6], BM_CLICK, 0, 0);
             assert(g_state->replacement_slot == 6 && g_state->settings.row_slots[6].empty());
             g_test_keyboard_modifiers = 0;
             SendMessageW(g_state->search, WM_KEYDOWN, VK_RETURN, 0);
             pump_for(80);
             g_test_keyboard_modifiers.reset();
             assert(g_pending_applies.empty() && g_state->replacement_slot == -1);
-            std::cout << "  [2] Alt+7 then Enter -> slot7 " << (g_state->settings.row_slots[6].empty() ? "FAILED" : "ok") << "\n";
+            std::cout << "  [2] Click then Enter -> slot7 " << (g_state->settings.row_slots[6].empty() ? "FAILED" : "ok") << "\n";
             assert(!g_state->settings.row_slots[6].empty());
             assert(g_state->settings.row_slots[6] == dragged_key);
 
@@ -1240,10 +1245,10 @@ int wmain(int argc, wchar_t** argv) {
             std::cout << "  [diag] after settings open: show_slot_row=" << (g_state->settings.show_slot_row ? 1 : 0)
                       << " combo=" << (int)SendMessageW(g_state->slot_row_key, CB_GETCURSEL, 0, 0)
                       << " count=" << (int)SendMessageW(g_state->slot_row_key, CB_GETCOUNT, 0, 0) << "\n";
-            for (int id : {kFilterId, kLightThemeId, kImeModeId,
+            for (int id : {kLightThemeId, kImeModeId, kOutsideId,
                            kSlotRowKeyId, kResultDigitKeyId, kHotkeyComboId}) {
                 const HWND combo = GetDlgItem(g_state->window, id);
-                std::cout << "  surface id=" << id << " settings=" << g_state->settings_visible << " extent=" << g_state->settings_extent << "\n";
+                std::cout << "  surface id=" << id << " settings=" << g_state->settings_visible << "\n";
                 assert(combo && IsWindowVisible(combo));
                 RECT face{};
                 assert(GetWindowRect(combo, &face));
@@ -1368,9 +1373,7 @@ int wmain(int argc, wchar_t** argv) {
             return 0;
         }
         else if (check == L"--settings-hints-visible") {
-            // Both explanatory notes next to the shortcut dropdowns were created but never
-            // positioned: zero-sized windows at the origin, invisible forever, so the
-            // settings page explained nothing about what those two rows do.
+            // Shortcut explanations now live on hover, not in two permanent text rows.
             show_console();
             SendMessageW(g_state->window, WM_COMMAND, kPreferencesId, 0);
             pump_for(420);
@@ -1380,8 +1383,8 @@ int wmain(int argc, wchar_t** argv) {
             GetClientRect(g_state->window, &client);
             struct Probe { const wchar_t* name; HWND window; };
             const Probe probes[] = {
-                {L"slot_row_hint", g_state->slot_row_hint},
-                {L"result_digit_hint", g_state->result_digit_hint},
+                {L"general_tab", g_state->general_tab},
+                {L"manage_tab", g_state->manage_tab},
             };
             for (const auto& probe : probes) {
                 assert(probe.window && IsWindow(probe.window));
@@ -1403,15 +1406,15 @@ int wmain(int argc, wchar_t** argv) {
                 assert(origin.x >= 0);
                 assert(origin.x + w <= client.right);
             }
-            // And the page must be tall enough to show the last row, not clip it.
-            RECT window{};
-            GetWindowRect(g_state->window, &window);
-            RECT last{};
-            assert(GetWindowRect(g_state->result_digit_hint, &last));
-            assert(last.bottom <= window.bottom);
-            std::cout << "  window height=" << (window.bottom - window.top)
-                      << " last hint bottom=" << last.bottom << "\n";
-            std::cout << "PASS both settings notes are positioned, visible and inside the page\n";
+            assert(g_state->tooltip_texts.at(111).find(L"第二排的绑定仍会保留") != std::wstring::npos);
+            assert(g_state->tooltip_texts.at(112).find(L"临时输入数字") != std::wstring::npos);
+            assert(!IsWindowVisible(g_state->search) && !IsWindowVisible(g_state->update_button));
+            const auto old_client = client;
+            SendMessageW(g_state->manage_tab, BM_CLICK, 0, 0); pump();
+            GetClientRect(g_state->window, &client);
+            assert(EqualRect(&old_client, &client) && IsWindowVisible(g_state->update_button));
+            assert(!IsWindowVisible(g_state->slot_row_key) && !IsWindowVisible(g_state->result_digit_key));
+            std::cout << "PASS compact tabs, contextual shortcut tips and fixed page bounds\n";
             death_hook(nullptr, reinterpret_cast<AEGP_DeathRefcon>(g_state));
             return 0;
         }
@@ -1676,8 +1679,7 @@ int wmain(int argc, wchar_t** argv) {
             return 0;
         }
         else if (check == L"--keyboard-row-bind") {
-            // A Shift symbol is text, not an implicit reassignment. Bind an empty
-            // cell using the configured shortcut, then confirm the visible selection.
+            // Legacy Alt+digit must not edit or run a slot. Navigate on the home grid.
             show_console();
             g_state->settings.show_slot_row = true;
             g_state->settings.slot_row_modifier = L"Alt";
@@ -1698,8 +1700,18 @@ int wmain(int argc, wchar_t** argv) {
 
             SetFocus(g_state->results);
             SendMessageW(g_state->results, WM_SYSKEYDOWN, '3', 0);
-            assert(g_state->replacement_slot == 2 && g_state->settings.row_slots[2].empty());
+            assert(g_state->replacement_slot == -1 && g_pending_applies.empty());
             g_test_keyboard_modifiers = 0;
+            SetFocus(g_state->search);
+            const auto bind_from_home = [](int col) {
+                SetWindowTextW(g_state->search, L"");
+                SendMessageW(g_state->search, WM_KEYDOWN, VK_DOWN, 0);
+                for (int i=0; i<col; ++i) SendMessageW(g_state->search, WM_KEYDOWN, VK_RIGHT, 0);
+                SendMessageW(g_state->search, WM_KEYDOWN, VK_RETURN, 0);
+                assert(g_state->replacement_slot == col && g_state->settings.row_slots[col].empty());
+                SetWindowTextW(g_state->search, L"gao");
+            };
+            bind_from_home(2);
             SendMessageW(g_state->search, WM_KEYDOWN, VK_RETURN, 0);
             assert(g_state->replacement_slot == -1 && g_pending_applies.empty());
             assert(!g_state->settings.row_slots[2].empty());
@@ -1708,18 +1720,19 @@ int wmain(int argc, wchar_t** argv) {
             SetFocus(g_state->search);
             g_test_keyboard_modifiers = MOD_ALT;
             SendMessageW(g_state->search, WM_SYSKEYDOWN, '7', 0);
-            assert(g_state->replacement_slot == 6 && g_state->settings.row_slots[6].empty());
+            assert(g_state->replacement_slot == -1 && g_pending_applies.empty());
             g_test_keyboard_modifiers = 0;
+            bind_from_home(6);
             SendMessageW(g_state->search, WM_KEYDOWN, VK_RETURN, 0);
             assert(g_state->replacement_slot == -1 && g_pending_applies.empty());
             assert(!g_state->settings.row_slots[6].empty());
             assert(g_state->settings.row_slots[6] == expected);
 
-            // The digit must NOT have been typed into the search box.
+            // The original empty query is restored. Shift symbols remain text.
             wchar_t text[64]{};
             GetWindowTextW(g_state->search, text, 64);
             std::cout << "  search text after the binds: " << wide_to_utf8(text) << "\n";
-            assert(std::wstring(text) == L"gao");
+            assert(std::wstring(text) == L"");
 
             g_test_keyboard_modifiers.reset();
             // And the bindings reached the file.
@@ -1733,8 +1746,7 @@ int wmain(int argc, wchar_t** argv) {
             GetWindowTextW(g_state->search, text, 64);
             assert(std::wstring(text).find(L"$") != std::wstring::npos && g_state->settings.row_slots[3].empty());
             SetWindowTextW(g_state->search, L"gao");
-            // Shift must not bind when a group is configured to use Shift: that key is the
-            // effect shortcut then, and silently rebinding would be a regression.
+            // Shift remains text even when imported as a legacy modifier.
             g_state->settings.slot_row_modifier = L"Shift";
             xfx::SettingsStore::save(g_test_settings_path, g_state->settings);
             for (auto& slot : g_state->settings.row_slots) slot.clear();
@@ -1745,8 +1757,8 @@ int wmain(int argc, wchar_t** argv) {
             pump_for(60);
             g_test_keyboard_modifiers.reset();
             assert(g_state->settings.row_slots[2].empty());
-            assert(g_state->replacement_slot == 2 && g_pending_applies.empty());
-            std::cout << "PASS explicit keyboard binding preserves Shift symbols and configured modifiers\n";
+            assert(g_state->replacement_slot == -1 && g_pending_applies.empty());
+            std::cout << "PASS explicit keyboard binding preserves Shift symbols and ignores legacy modifiers\n";
             death_hook(nullptr, reinterpret_cast<AEGP_DeathRefcon>(g_state));
             return 0;
         }
@@ -1952,7 +1964,7 @@ int wmain(int argc, wchar_t** argv) {
                     GetDlgItem(g_state->window, kResultDigitKeyId), CB_GETCURSEL, 0, 0);
                 std::cout << "  combos on open: slotRow=" << slot_sel
                           << " digit=" << digit_sel << "\n";
-                assert(slot_sel == 3);    // Alt + 数字
+                assert(slot_sel == 1);    // visible, independent of legacy Alt
                 assert(digit_sel == 0);   // 关闭
             }
             SendMessageW(g_state->window, WM_CLOSE, 0, 0);
@@ -2087,11 +2099,7 @@ int wmain(int argc, wchar_t** argv) {
             return 0;
         }
         else if (check == L"--shortcut-choice-roundtrip") {
-            // The two shortcut dropdowns store "closed" and "no modifier" as DIFFERENT
-            // selections that both map to an empty modifier string. Reopening the page must
-            // restore exactly what was chosen, or the user sees a value they never picked.
-            // Each group is exercised with the OTHER group turned off, because two groups
-            // both set to "no modifier" is a real conflict the plugin must refuse.
+            // Check all combinations; legacy modifiers survive the save.
             show_console();
             auto open_settings = [&](bool open) {
                 SendMessageW(g_state->window, WM_COMMAND, kPreferencesId, 0);
@@ -2106,65 +2114,24 @@ int wmain(int argc, wchar_t** argv) {
                 pump_for(90);
                 return static_cast<int>(SendMessageW(combo, CB_GETCURSEL, 0, 0));
             };
-            // Slot row first, with the digit group off.
-            g_state->settings.result_digit_shortcut = false;
-            g_state->settings.result_digit_modifier.clear();
-            open_settings(true);
-            for (int index = 0; index < 6; ++index) {
-                const int applied = pick(kSlotRowKeyId, index);
-                if(index==1){assert(applied==0);continue;} // bare digits belong to primary slots
-                assert(applied == index);
-                open_settings(false);
+            g_state->settings.row_slots[6] = L"ADBE Glo2";
+            const auto legacy = g_state->settings;
+            for (int row : {0, 1}) for (int result : {0, 1}) {
                 open_settings(true);
-                const HWND again = GetDlgItem(g_state->window, kSlotRowKeyId);
-                assert(again);
-                const LRESULT restored = SendMessageW(again, CB_GETCURSEL, 0, 0);
-                std::cout << "  slotRow picked=" << index << " restored=" << restored << "\n";
-                assert(restored == index);
-                if (index == 0) {
-                    assert(!g_state->settings.show_slot_row);
-                    assert(g_state->settings.slot_row_modifier.empty());
-                } else if (index == 1) {
-                    assert(g_state->settings.show_slot_row);
-                    assert(g_state->settings.slot_row_modifier.empty());
-                } else {
-                    assert(g_state->settings.show_slot_row);
-                    assert(g_state->settings.slot_row_modifier ==
-                        std::wstring(kShortcutChoices[static_cast<size_t>(index)].modifier));
-                }
-            }
-            open_settings(false);
-
-            // Then the digit group, with the slot row off.
-            g_state->settings.show_slot_row = false;
-            g_state->settings.slot_row_modifier.clear();
-            open_settings(true);
-            for (int index = 0; index < 6; ++index) {
-                const int applied = pick(kResultDigitKeyId, index);
-                if(index==1){assert(applied==0);continue;} // bare digits belong to primary slots
-                assert(applied == index);
+                assert(pick(kSlotRowKeyId, row) == row);
+                assert(pick(kResultDigitKeyId, result) == result);
                 open_settings(false);
+                assert(!!IsWindowVisible(g_state->slot_row_buttons[0]) == !!row);
+                assert(g_state->settings.show_slot_row == !!row && g_state->settings.result_digit_shortcut == !!result);
+                assert(g_state->settings.row_slots == legacy.row_slots && g_state->settings.slot_row_modifier == legacy.slot_row_modifier);
+                assert(g_state->settings.result_digit_modifier == legacy.result_digit_modifier);
+                assert(xfx::SettingsStore::load(g_test_settings_path) == g_state->settings);
                 open_settings(true);
-                const HWND again = GetDlgItem(g_state->window, kResultDigitKeyId);
-                assert(again);
-                const LRESULT restored = SendMessageW(again, CB_GETCURSEL, 0, 0);
-                std::cout << "  digit   picked=" << index << " restored=" << restored << "\n";
-                assert(restored == index);
+                assert(SendMessageW(g_state->slot_row_key, CB_GETCURSEL, 0, 0) == row);
+                assert(SendMessageW(g_state->result_digit_key, CB_GETCURSEL, 0, 0) == result);
+                open_settings(false);
             }
-            open_settings(false);
-
-            // And two groups with the same modifier must be refused, not silently applied.
-            g_state->settings.show_slot_row = true;
-            g_state->settings.slot_row_modifier = L"Ctrl";
-            g_state->settings.result_digit_shortcut = true;
-            g_state->settings.result_digit_modifier = L"Ctrl";
-            open_settings(true);
-            pick(kResultDigitKeyId, 4);   // Shift: no conflict
-            assert(g_state->settings.result_digit_modifier == L"Shift");
-            const int refused = pick(kResultDigitKeyId, 2);   // Ctrl: conflicts with slot row
-            assert(refused == 4);                             // put back to the stored value
-            assert(g_state->settings.result_digit_modifier == L"Shift");
-            std::cout << "PASS the shortcut dropdowns restore exactly the choice that was made\n";
+            std::cout << "PASS all four independent switch combinations and saved slots\n";
             death_hook(nullptr, reinterpret_cast<AEGP_DeathRefcon>(g_state));
             return 0;
         }
@@ -2179,9 +2146,8 @@ int wmain(int argc, wchar_t** argv) {
             const int bottom_top = (std::max)(work.top, work.bottom - bare_height - 8);
             SetWindowPos(g_state->window, HWND_TOP, work.left + 60, bottom_top, 520, bare_height,
                 SWP_SHOWWINDOW);
-            SendMessageW(g_state->window, WM_COMMAND, kPreferencesId, 0);
-            pump_for(320);
             for (int id : {kFilterId, kImeModeId, kHotkeyComboId}) {
+                if (id == kImeModeId) { SendMessageW(g_state->window, WM_COMMAND, kPreferencesId, 0); pump(); }
                 const HWND combo = GetDlgItem(g_state->window, id);
                 assert(combo && IsWindowVisible(combo));
                 SetFocus(combo);
@@ -2341,7 +2307,7 @@ int wmain(int argc, wchar_t** argv) {
             {
                 const HWND slot_combo = GetDlgItem(g_state->window, kSlotRowKeyId);
                 assert(slot_combo && IsWindowVisible(slot_combo));
-                SendMessageW(slot_combo, CB_SETCURSEL, 3, 0);
+                SendMessageW(slot_combo, CB_SETCURSEL, 1, 0);
                 SendMessageW(g_state->window, WM_COMMAND,
                     MAKEWPARAM(kSlotRowKeyId, CBN_SELCHANGE),
                     reinterpret_cast<LPARAM>(slot_combo));
@@ -2884,7 +2850,7 @@ int wmain(int argc, wchar_t** argv) {
             assert(std::none_of(g_state->slot_row_buttons.begin(), g_state->slot_row_buttons.end(),
                 [](HWND b) { return b && IsWindowVisible(b); }));
 
-            // Alt already belongs to result digits. A conflict must not turn the row on.
+            // A stale six-entry selection cannot turn the strip on.
             SendMessageW(g_state->window, WM_COMMAND, kPreferencesId, 0);
             pump_for(280);
             const HWND slot_combo = GetDlgItem(g_state->window, kSlotRowKeyId);
@@ -2895,7 +2861,7 @@ int wmain(int argc, wchar_t** argv) {
                 reinterpret_cast<LPARAM>(slot_combo));
             pump_for(320);
             assert(!g_state->settings.show_slot_row && SendMessageW(slot_combo, CB_GETCURSEL, 0, 0) == 0);
-            SendMessageW(slot_combo, CB_SETCURSEL, modifier_combo_index(L"Ctrl"), 0);
+            SendMessageW(slot_combo, CB_SETCURSEL, 1, 0);
             SendMessageW(g_state->window, WM_COMMAND, MAKEWPARAM(kSlotRowKeyId, CBN_SELCHANGE),
                          reinterpret_cast<LPARAM>(slot_combo));
             assert(g_state->settings.show_slot_row);
@@ -3305,11 +3271,7 @@ int wmain(int argc, wchar_t** argv) {
             return 0;
         }
         else if (check == L"--alt-digit-without-keyboard-state") {
-            // USER REPORT: "第二排=Alt+1-... 该功能快捷键仅支持鼠标点击应用."
-            // Root cause: GetKeyState(VK_MENU) reflects the calling thread's queue, and AE's
-            // UI thread routinely has Alt already consumed by its own accelerator handling.
-            // A WM_SYSKEYDOWN exists ONLY because Alt is held, so the message type must
-            // supply MOD_ALT when the key-state probe says otherwise.
+            // WM_SYSKEYDOWN is not for us even with an empty modifier probe.
             show_console();
             g_state->settings.show_slot_row = true;
             g_state->settings.slot_row_modifier = L"Alt";
@@ -3329,14 +3291,14 @@ int wmain(int argc, wchar_t** argv) {
             g_test_keyboard_modifiers = 0;
             assert(syskey_implies_alt(WM_SYSKEYDOWN));
             assert((modifiers_for_message(WM_SYSKEYDOWN) & MOD_ALT) != 0);
-            // The window proc must still route it to the second strip.
+            // No legacy binding should consume a system key.
             SendMessageW(g_state->results, WM_SYSKEYDOWN, '5', down);
-            assert(!g_pending_applies.empty());
+            assert(g_pending_applies.empty() && g_state->replacement_slot == -1);
             g_pending_applies.clear();
             // A plain WM_KEYDOWN with no Alt held must NOT be treated as Alt+digit.
             assert((modifiers_for_message(WM_KEYDOWN) & MOD_ALT) == 0);
             g_test_keyboard_modifiers.reset();
-            std::cout << "PASS Alt+digit fires from WM_SYSKEYDOWN even when the key state reports no Alt\n";
+            std::cout << "PASS Alt+digit is not captured, even with an empty key state\n";
             death_hook(nullptr, reinterpret_cast<AEGP_DeathRefcon>(g_state));
             return 0;
         }
@@ -3353,6 +3315,7 @@ int wmain(int argc, wchar_t** argv) {
             std::vector<LRESULT> seen;
             for (int step = 0; step < 5; ++step) {
                 SendMessageW(g_state->search, WM_KEYDOWN, VK_TAB, 0);
+                SendMessageW(g_state->search, WM_KEYUP, VK_TAB, 0);
                 pump();
                 const LRESULT selection = SendMessageW(g_state->filter, CB_GETCURSEL, 0, 0);
                 if (std::find(seen.begin(), seen.end(), selection) == seen.end())
@@ -3441,9 +3404,7 @@ int wmain(int argc, wchar_t** argv) {
             return 0;
         }
         else if (check == L"--slot-row-alt-fires") {
-            // Set the second-strip binding to Alt+1..9, and Alt+digit arrives as
-            // WM_SYSKEYDOWN. If the key handler only listens to WM_KEYDOWN, the shortcut
-            // simply never fires - which reads as "the second strip does not work".
+            // Legacy profiles must not restore a shortcut for the second strip.
             show_console();
             ui_update_checks::place_test_window(g_state->window);
             g_test_keyboard_modifiers = 0; // only the modifiers dispatched by the fixture
@@ -3470,30 +3431,21 @@ int wmain(int argc, wchar_t** argv) {
                 assert(resolvable);
             }
             const LPARAM down = MAKELPARAM(1, 0x4E);
-            // With Alt held, Alt+3 must be consumed as the strip shortcut and must queue
-            // the bound effect for the host.
-            g_test_keyboard_modifiers = MOD_ALT;
-            assert(digit_shortcut_allowed() && g_state->settings.slot_row_modifier == L"Alt");
-            assert(try_digit_shortcut('3', down, false));
-            assert(!g_pending_applies.empty());
-            g_pending_applies.clear();
-            // In a non-empty edit 3 remains text; on the list it belongs to the
-            // primary slot, never to the second strip or the third result.
+            for (UINT held : {MOD_ALT, MOD_SHIFT, MOD_CONTROL, MOD_ALT | MOD_CONTROL}) {
+                g_test_keyboard_modifiers = held;
+                assert(!dispatch_digit_shortcut('3', down));
+                for (HWND target : {g_state->results, g_state->search, g_state->window})
+                    SendMessageW(target, held & MOD_ALT ? WM_SYSKEYDOWN : WM_KEYDOWN, '3', down);
+                assert(g_pending_applies.empty() && g_state->replacement_slot < 0);
+            }
             g_test_keyboard_modifiers = 0;
-            assert(!try_digit_shortcut('3', down, true));
-            assert(g_pending_applies.empty());
-            g_state->settings.slots[2] = L"ADBE Glo2";
-            assert(try_digit_shortcut('3', down, false));
-            assert(g_pending_applies.size() == 1 && g_pending_applies.front().item_key == L"ADBE Glo2");
-            g_pending_applies.clear();
-            // The window proc must route WM_SYSKEYDOWN into that handler at all.
-            g_test_keyboard_modifiers = MOD_ALT;
-            SetFocus(g_state->results);
-            SendMessageW(g_state->results, WM_SYSKEYDOWN, '3', down);
+            SetWindowTextW(g_state->search, L"");
+            assert(IsWindowVisible(g_state->slot_row_buttons[2]));
+            SendMessageW(g_state->slot_row_buttons[2], BM_CLICK, 0, 0);
             assert(g_pending_applies.size() == 1 && g_pending_applies.front().item_key == g_state->settings.row_slots[2]);
             g_pending_applies.clear();
             g_test_keyboard_modifiers.reset();
-            std::cout << "PASS Alt+digit reaches the second strip (WM_SYSKEYDOWN)\n";
+            std::cout << "PASS second strip ignores legacy chords but accepts clicks\n";
             death_hook(nullptr, reinterpret_cast<AEGP_DeathRefcon>(g_state));
             return 0;
         }
@@ -3513,14 +3465,11 @@ int wmain(int argc, wchar_t** argv) {
             const auto data = SendMessageW(g_state->results, LB_GETITEMDATA, 0, 0);
             assert(data && data != LB_ERR);
             const auto expected = item_key(*reinterpret_cast<const xfx::CatalogItem*>(data));
-
-            // 1. Shift+click an empty cell.
-            SendMessageW(g_state->results, LB_SETCURSEL, 0, 0);
-            g_test_keyboard_modifiers = MOD_SHIFT;
-            SendMessageW(g_state->window, WM_COMMAND,
-                MAKEWPARAM(kSlotRowFirstId + 0, BN_CLICKED),
-                reinterpret_cast<LPARAM>(g_state->slot_row_buttons[0]));
-            g_test_keyboard_modifiers.reset();
+            // A queued click on a hidden shortcut must neither bind nor apply.
+            SendMessageW(g_state->slot_row_buttons[0], BM_CLICK, 0, 0);
+            assert(g_state->replacement_slot == -1 && g_pending_applies.empty());
+            // Explicitly start a picker with an existing result (no hidden button clicks).
+            begin_slot_replacement(0);
             pump();
             assert(g_state->replacement_slot == 0 && g_state->settings.row_slots[0].empty());
             assert(g_pending_applies.empty() && GetFocus() == g_state->search);
@@ -3529,11 +3478,7 @@ int wmain(int argc, wchar_t** argv) {
             SendMessageW(g_state->search, WM_KEYDOWN, VK_RETURN, 0);
             assert(g_state->replacement_slot == -1 && g_pending_applies.empty());
             assert(g_state->settings.row_slots[0] == expected);
-
-            // 2. Clicking an empty cell binds (no modifier key held).
-            SendMessageW(g_state->window, WM_COMMAND,
-                MAKEWPARAM(kSlotRowFirstId + 1, BN_CLICKED),
-                reinterpret_cast<LPARAM>(g_state->slot_row_buttons[1]));
+            begin_slot_replacement(1);
             pump();
             assert(g_state->replacement_slot == 1 && g_state->settings.row_slots[1].empty());
             assert(g_pending_applies.empty() && GetFocus() == g_state->search);
@@ -3552,11 +3497,7 @@ int wmain(int argc, wchar_t** argv) {
 
             // 4. Drag path.
             g_state->settings.row_slots[3].clear();
-            RECT cell{};
-            assert(GetWindowRect(g_state->slot_row_buttons[3], &cell));
-            g_test_drag_cursor = POINT{cell.left + 5, cell.top + 5};
             assign_row_slot_dragged(3, 0);
-            g_test_drag_cursor.reset();
             pump();
             assert(g_state->settings.row_slots[3] == expected);
 
@@ -3565,12 +3506,11 @@ int wmain(int argc, wchar_t** argv) {
             for (int slot = 0; slot < 4; ++slot)
                 assert(stored.row_slots[static_cast<size_t>(slot)] == expected);
 
-            // And every bound cell must show a real label, with the configured modifier.
+            // And every bound cell must show a real label without a chord.
             for (int slot = 0; slot < 4; ++slot) {
                 const auto label = slot_row_display_label(slot);
                 assert(!label.empty() && label != L"空");
-                const auto number = slot_number_text(slot, g_state->settings.slot_row_modifier);
-                assert(number == L"Alt+" + std::to_wstring(slot + 1));
+                assert(slot_row_cell_label(slot) != L"空");
             }
             std::cout << "PASS all four bind paths agree, persist and label correctly\n";
             death_hook(nullptr, reinterpret_cast<AEGP_DeathRefcon>(g_state));
@@ -3596,6 +3536,7 @@ int wmain(int argc, wchar_t** argv) {
             const auto data = SendMessageW(g_state->results, LB_GETITEMDATA, 0, 0);
             const auto expected = item_key(*reinterpret_cast<const xfx::CatalogItem*>(data));
             // Click cell 7, which is empty.
+            SetWindowTextW(g_state->search, L"");
             assert(IsWindowVisible(g_state->slot_row_buttons[7]));
             SendMessageW(g_state->window, WM_COMMAND,
                 MAKEWPARAM(kSlotRowFirstId + 7, BN_CLICKED),
@@ -3603,6 +3544,8 @@ int wmain(int argc, wchar_t** argv) {
             pump();
             assert(g_state->replacement_slot == 7 && g_state->settings.row_slots[7].empty());
             assert(g_pending_applies.empty() && GetFocus() == g_state->search);
+            assert(!IsWindowVisible(g_state->slot_row_buttons[7]));
+            SetWindowTextW(g_state->search, L"gao");
             wchar_t query7[32]{}; GetWindowTextW(g_state->search, query7, 32);
             assert(std::wstring(query7) == L"gao" && SendMessageW(g_state->results, LB_GETCURSEL, 0, 0) == 0);
             SendMessageW(g_state->search, WM_KEYDOWN, VK_RETURN, 0);
@@ -3623,37 +3566,37 @@ int wmain(int argc, wchar_t** argv) {
             return 0;
         }
         else if (check == L"--slot-row-menu") {
-            show_console();
+            g_test_keyboard_modifiers = 0;
             g_state->settings.show_slot_row = true;
             g_state->settings.row_slots[5].clear();
             layout_controls(g_state->window);
             SetWindowTextW(g_state->search, L"gao");
             populate_results();
-            pump_for(160);
-            assert(IsWindowVisible(g_state->slot_row_buttons[5]));
-            // Nothing selected: binding must refuse instead of silently doing nothing.
-            SendMessageW(g_state->results, LB_SETCURSEL, static_cast<WPARAM>(-1), 0);
-            g_test_popup_command = 70 + 5;   // "bind here" in the strip menu
-            SendMessageW(g_state->slot_row_buttons[5], WM_CONTEXTMENU,
-                reinterpret_cast<WPARAM>(g_state->slot_row_buttons[5]), MAKELPARAM(-1, -1));
             pump();
-            assert(g_state->settings.row_slots[5].empty());
-            // Select a row, then bind through the same menu command.
-            assert(SendMessageW(g_state->results, LB_GETCOUNT, 0, 0) > 0);
-            SendMessageW(g_state->results, LB_SETCURSEL, 0, 0);
-            g_test_popup_command = 70 + 5;
-            SendMessageW(g_state->slot_row_buttons[5], WM_CONTEXTMENU,
-                reinterpret_cast<WPARAM>(g_state->slot_row_buttons[5]), MAKELPARAM(-1, -1));
-            pump();
-            assert(!g_state->settings.row_slots[5].empty());
+            const HWND slot = g_state->slot_row_buttons[5];
+            assert(!IsWindowVisible(slot));
+            const auto menu = [&](UINT command) {
+                g_test_popup_command = command; // never open an interactive menu
+                SendMessageW(slot, WM_CONTEXTMENU, reinterpret_cast<WPARAM>(slot), MAKELPARAM(-1, -1));
+                pump();
+            };
+            menu(75);
+            assert(g_test_popup_command == 75 && g_state->replacement_slot == -1 && g_state->settings.row_slots[5].empty());
+            g_test_popup_command.reset();
+            SetWindowTextW(g_state->search, L""); pump();
+            assert(IsWindowVisible(slot));
+            menu(75);
+            assert(!g_test_popup_command && g_state->replacement_slot == 5);
+            SetWindowTextW(g_state->search, L"gao");
+            assert(g_state->last_result_rows > 0 && !IsWindowVisible(slot));
+            const auto expected = item_key(*g_state->displayed_results.at(0));
+            SendMessageW(g_state->search, WM_KEYDOWN, VK_RETURN, 0); pump();
+            assert(g_state->settings.row_slots[5] == expected && IsWindowVisible(slot));
             assert(xfx::SettingsStore::load(g_test_settings_path).row_slots[5] ==
                 g_state->settings.row_slots[5]);
             // And clear it through the same menu.
-            g_test_popup_command = 80 + 5;
-            SendMessageW(g_state->slot_row_buttons[5], WM_CONTEXTMENU,
-                reinterpret_cast<WPARAM>(g_state->slot_row_buttons[5]), MAKELPARAM(-1, -1));
-            pump();
-            assert(g_state->settings.row_slots[5].empty());
+            menu(85);
+            assert(!g_test_popup_command && g_state->settings.row_slots[5].empty() && g_pending_applies.empty());
             std::cout << "PASS second strip context menu binds and clears a cell\n";
             death_hook(nullptr, reinterpret_cast<AEGP_DeathRefcon>(g_state));
             return 0;
@@ -3992,10 +3935,8 @@ else if (check == L"--popup-round") {
             g_state->settings.result_digit_shortcut = true;
             g_state->settings.result_digit_modifier = L"";
             assert(ensure_settings_controls(g_state->window));
-            SendMessageW(g_state->slot_row_key, CB_SETCURSEL, 3, 0);
             SendMessageW(g_state->hotkey_combo, CB_SETCURSEL, 1, 0);
-            SendMessageW(g_state->result_digit_key, CB_SETCURSEL, 1, 0);
-            refresh_shortcut_choice_labels();
+            sync_digit_options();
             SendMessageW(g_state->window, WM_COMMAND, kPreferencesId, 0);
             pump_for(260);
             layout_controls(g_state->window);
@@ -4033,11 +3974,13 @@ else if (check == L"--popup-round") {
         else if (check == L"--update-settings") {
             for (const int width : {520, 360}) for (auto mode : {xfx::ThemeMode::Dark, xfx::ThemeMode::Light}) {
                 set_theme_mode(mode);
-                SetWindowPos(g_state->window, nullptr, 0, 0, width, 154, SWP_NOMOVE | SWP_NOZORDER);
+                SetWindowPos(g_state->window, nullptr, 0, 0, ui_px(width), ui_px(228), SWP_NOMOVE | SWP_NOZORDER);
                 if (g_state->settings_visible) SendMessageW(g_state->window, WM_COMMAND, kPreferencesId, 0);
                 g_test_update_info = {}; refresh_update_ui();
-                assert(!IsWindowVisible(g_state->update_button));
+                check_release_pair(true);
                 SendMessageW(g_state->window, WM_COMMAND, kPreferencesId, 0); pump();
+                SendMessageW(g_state->manage_tab, BM_CLICK, 0, 0); pump();
+                check_release_pair(false);
                 wchar_t text[128]{};
                 for (auto state : {xfx::UpdateInfo::Idle, xfx::UpdateInfo::Current, xfx::UpdateInfo::Failed}) {
                     g_test_update_info = {state}; refresh_update_ui(); pump();
@@ -4053,7 +3996,10 @@ else if (check == L"--popup-round") {
                     refresh_update_ui();
                     layout_controls(g_state->window);
                     SendMessageW(g_state->window, WM_COMMAND, kPreferencesId, 0);
+                    check_release_pair(true);
                     SendMessageW(g_state->window, WM_COMMAND, kPreferencesId, 0); pump();
+                    SendMessageW(g_state->manage_tab, BM_CLICK, 0, 0); pump();
+                    check_release_pair(false);
                     GetWindowTextW(g_state->update_button, text, 128);
                     assert(std::wstring(text) == phase.second);
                     assert(IsWindowVisible(g_state->update_button));
@@ -4073,33 +4019,44 @@ else if (check == L"--popup-round") {
                 if (argc > 1) save_test_preview(g_state->window, regression_artifacts /
                     (std::wstring(L"update-settings-") + std::to_wstring(width) + (mode == xfx::ThemeMode::Dark ? L"-dark.png" : L"-light.png")));
                 SendMessageW(g_state->window, WM_COMMAND, kPreferencesId, 0); pump();
+                check_release_pair(true);
             }
             std::cout << "PASS persistent settings update entry across offline/current/new versions, widths and themes\n";
         }
         else if (check == L"--update-button") {
             xfx::script_bridge().set_available(true);
-            assert(!IsWindowVisible(g_state->update_button));
+            ui_update_checks::assert_settings_absent();
+            check_release_pair(true);
             for (auto mode : {xfx::ThemeMode::Dark, xfx::ThemeMode::Light}) {
                 set_theme_mode(mode);
                 const RECT search = child_rect_in_parent(g_state->window, g_state->search);
                 const auto slots = g_state->settings.slots;
+                const auto before = child_rect_in_parent(g_state->window, g_state->status);
+                const auto layouts = g_test_layout_count;
                 g_test_update_info = {xfx::UpdateInfo::Available, "1.0.28"};
                 refresh_update_ui(); pump();
-                assert(IsWindowVisible(g_state->update_button) && IsWindowEnabled(g_state->update_button));
-                const auto button = child_rect_in_parent(g_state->window, g_state->update_button);
+                check_release_pair(true);
                 const auto status = child_rect_in_parent(g_state->window, g_state->status);
                 const auto after = child_rect_in_parent(g_state->window, g_state->search);
-                assert(EqualRect(&search, &after) && status.right <= button.left && g_state->settings.slots == slots);
+                assert(EqualRect(&search, &after) && EqualRect(&before, &status) && g_state->settings.slots == slots);
+                assert(layouts == g_test_layout_count);
                 assert(xfx::script_bridge().update_status().find("available\t1.0.28") != std::string::npos);
                 if (argc > 1) save_test_preview(g_state->window, regression_artifacts /
                     (mode == xfx::ThemeMode::Dark ? L"update-dark.png" : L"update-light.png"));
                 g_test_update_info.state = xfx::UpdateInfo::Downloading; refresh_update_ui();
+                check_release_pair(true);
+                SendMessageW(g_state->window, WM_COMMAND, kPreferencesId, 0); pump();
+                SendMessageW(g_state->manage_tab, BM_CLICK, 0, 0); pump();
+                check_release_pair(false);
                 assert(!IsWindowEnabled(g_state->update_button));
                 g_test_update_info.state = xfx::UpdateInfo::Ready; refresh_update_ui();
                 wchar_t label[64]{}; GetWindowTextW(g_state->update_button, label, 64);
                 assert(std::wstring(label) == L"安装更新");
+                assert(IsWindowEnabled(g_state->update_button));
+                SendMessageW(g_state->window, WM_COMMAND, kPreferencesId, 0); pump();
+                check_release_pair(true);
                 g_test_update_info = {}; refresh_update_ui();
-                assert(!IsWindowVisible(g_state->update_button));
+                check_release_pair(true);
             }
             std::cout << "PASS update button dark/light state, non-overlap and original home preservation\n";
         }
@@ -4172,7 +4129,7 @@ else if (check == L"--popup-round") {
             const HWND button = GetDlgItem(g_state->window, 1100 + index);
             assert(IsWindow(button) && IsWindowVisible(button));
             wchar_t label[32]{}; GetWindowTextW(button, label, 32);
-            assert(std::wstring(label) == xfx::layer_styles[static_cast<size_t>(index)].short_label);
+            assert(std::wstring(label) == xfx::layer_styles[static_cast<size_t>(index)].label);
             const RECT cell = child_rect_in_parent(g_state->window, button);
             assert(cell.bottom - cell.top >= ui_px(28) && cell.right - cell.left >= ui_px(28));
             if (index) assert(cell.top == previous.top && cell.left >= previous.right + ui_px(2));
@@ -4209,23 +4166,21 @@ else if (check == L"--popup-round") {
     {
         const RECT search = child_rect_in_parent(g_state->window, g_state->search);
         const RECT filter = child_rect_in_parent(g_state->window, g_state->filter);
-        const RECT github = child_rect_in_parent(g_state->window, g_state->github_button);
+        check_release_pair(true);
         const RECT capture = child_rect_in_parent(g_state->window, g_state->capture);
         assert(!IsWindow(GetDlgItem(g_state->window, 1015)));
         const RECT preferences = child_rect_in_parent(g_state->window, g_state->preferences);
         RECT client{}; GetClientRect(g_state->window, &client);
-        assert(filter.top == 10 && filter.bottom - filter.top == 36);
-        // Three icon buttons now share the right end: GitHub, camera, settings.
-        for (const RECT* button : {&github, &capture, &preferences})
+        assert(filter.top == ui_px(10) && filter.bottom - filter.top == ui_px(36));
+        for (const RECT* button : {&capture, &preferences})
             assert(button->top == filter.top && button->bottom == filter.bottom);
-        assert(filter.left - search.right == 8);
-        assert(github.left - filter.right == 4);
-        assert(capture.left - github.right == 4);
-        assert(preferences.left - capture.right == 4);
+        assert(std::abs(filter.left - search.right - ui_px(8)) <= 1);
+        assert(std::abs(capture.left - filter.right - ui_px(4)) <= 1);
+        assert(std::abs(preferences.left - capture.right - ui_px(4)) <= 1);
         const auto metrics = input_font_metrics(g_state->search);
         assert(search.bottom - search.top == metrics.tmHeight);
         assert(std::abs((search.top + search.bottom) - (filter.top + filter.bottom)) <= 1);
-        assert(preferences.right == client.right - 8);
+        assert(preferences.right == client.right - ui_px(8));
     }
     {
         g_test_search_hint_paint_count = 0;
@@ -4495,7 +4450,13 @@ else if (check == L"--popup-round") {
     // The window edge should use the native caption drag path.
     assert(SendMessageW(g_state->window, WM_NCHITTEST, 0,
         MAKELPARAM(drag_window_rect.left + 1, drag_window_rect.top + 1)) == HTCAPTION);
+    // An inset hit belongs to the first shortcut, not the surrounding frame.
     SendMessageW(g_state->results, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(2, 2));
+    assert(!g_state->drag_active && g_state->result_click_pending && g_state->result_click_row == 0);
+    SendMessageW(g_state->results, WM_CANCELMODE, 0, 0);
+    assert(!g_state->result_click_pending && !g_state->result_click_redraw_held);
+    // The uncovered left margin next to the list must still start a window drag.
+    SendMessageW(g_state->window, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(2, ui_px(58)));
     assert(g_state->drag_active && !g_state->drag_pending);
     SendMessageW(g_state->window, WM_LBUTTONUP, 0, MAKELPARAM(2, 2));
     assert(!g_state->drag_active && !g_state->drag_pending);
@@ -4669,17 +4630,13 @@ else if (check == L"--popup-round") {
     GetKeyboardState(saved_keys); SetKeyboardState(digit_keys);
     // Real main-row digit carries scan code 0x02 ('1'). Passing 0 exercises no path at
     // all, so the digit fell through to the default edit behaviour.
-    // Shortcut-strip mode: the digit is consumed by the favourites shortcut, so the
-    // second strip has to be enabled and its first cell bound for that path to exist.
     // Shortcut-strip mode: a main-row digit is consumed by the strip shortcut and must
     // never be typed into the search box. The apply itself runs on the idle hook (which
     // this harness does drive), so only the "no text inserted" contract is asserted here;
     // the apply path has its own checks.
     {
         const auto saved = g_state->settings;
-        g_state->settings.show_slot_row = true;
-        g_state->settings.slot_row_modifier = L"";
-        g_state->settings.row_slots[0] = L"ADBE Gaussian Blur 2";
+        g_state->settings.slots[0] = L"ADBE Gaussian Blur 2";
         search_edit_proc(g_state->search, WM_KEYDOWN, '1', 0x00020001);
         search_edit_proc(g_state->search, WM_CHAR, '1', 0x00020001);
         // The pressed key staged an apply. Drop it: running it would close the palette and
@@ -4756,16 +4713,18 @@ else if (check == L"--popup-round") {
     // tolerance the DPI scaling needs rather than the exact HWND heights.
     assert(std::abs((hotkey_label_rect.top + hotkey_label_rect.bottom) -
         (hotkey_edit_rect.top + hotkey_edit_rect.bottom)) <= 12);
+    SendMessageW(g_state->manage_tab, BM_CLICK, 0, 0); pump();
+    assert(IsWindowVisible(g_state->refresh) && !IsWindowVisible(g_state->hotkey_combo));
     RECT refresh_rect{}, dictionary_rect{};
     GetWindowRect(g_state->refresh, &refresh_rect);
     GetWindowRect(g_state->dictionary, &dictionary_rect);
-    // One caption column, one control column: the library buttons line up with the
-    // shortcut field, and the row uses the same 8px gap as every other row.
-    assert(refresh_rect.left == hotkey_edit_rect.left);
-    assert(dictionary_rect.left - refresh_rect.right == 8);
+    // Maintenance actions use the full page, not the narrower value column.
+    assert(refresh_rect.left == hotkey_label_rect.left);
+    assert(std::abs(dictionary_rect.right - hotkey_edit_rect.right) <= 1);
+    assert(std::abs(dictionary_rect.left - refresh_rect.right - ui_px(SettingsGrid::gap)) <= 1);
     POINT saved_cursor{}; GetCursorPos(&saved_cursor);
     SetCursorPos(60, 60); pump();
-    for (HWND button : {g_state->capture, g_state->preferences,
+    for (HWND button : {g_state->preferences,
         g_state->refresh, g_state->dictionary,
         g_state->import_settings, g_state->export_settings})
         check_button_hover(button);
@@ -4779,18 +4738,20 @@ else if (check == L"--popup-round") {
     SetCursorPos(saved_cursor.x, saved_cursor.y);
     SendMessageW(g_state->window, WM_COMMAND, kPreferencesId, 0); pump_for(240);
     assert(!IsWindowVisible(g_state->hotkey_combo));
+    check_button_hover(g_state->capture);
     if (argc > 1) {
         SetWindowPos(g_state->window, nullptr, 80, 80, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
         save_test_preview(g_state->window, argv[1]);
         save_test_preview(g_state->window, fs::path(argv[1]).parent_path() / L"ui-preview-dark.png");
     }
+    SendMessageW(g_state->window, WM_COMMAND, kPreferencesId, 0); pump();
     const HWND theme_choice = GetDlgItem(g_state->window, 1032);
-    assert(theme_choice); // The appearance option must be reachable in native settings.
+    assert(IsWindowVisible(theme_choice));
     SendMessageW(theme_choice, CB_SETCURSEL, static_cast<int>(xfx::ThemeMode::Light), 0);
     SendMessageW(g_state->window, WM_COMMAND, MAKEWPARAM(1032, CBN_SELCHANGE), 0);
     assert(g_state->settings.light_theme && xfx::SettingsStore::load(g_test_settings_path).light_theme);
     SetCursorPos(60, 60); pump();
-    check_button_hover(g_state->capture);
+    check_button_hover(g_state->preferences);
     LOGBRUSH theme_brush{};
     assert(GetObjectW(g_state->background_brush, sizeof(theme_brush), &theme_brush));
     assert(theme_brush.lbColor == RGB(237,237,237));
@@ -4801,6 +4762,7 @@ else if (check == L"--popup-round") {
     assert(GetObjectW(g_state->background_brush, sizeof(theme_brush), &theme_brush));
     assert(theme_brush.lbColor == RGB(237,237,237));
     assert(SetFileAttributesW(g_test_settings_path.c_str(), FILE_ATTRIBUTE_NORMAL));
+    SendMessageW(g_state->window, WM_COMMAND, kPreferencesId, 0); pump();
     prepare_dialog(L"编辑搜索别名", L"取消的浅色别名", IDCANCEL);
     edit_item_aliases(g_test_catalog[0]);
     assert(dialog_handled && g_state->settings.light_theme);
@@ -4936,7 +4898,7 @@ else if (check == L"--popup-round") {
     assert(bridge.status(request_id).starts_with("XFX1\tOK\t"));
     assert(g_state->settings_visible && IsWindowVisible(g_state->window));
     pump_for(350);
-    assert(g_state->settings_extent == g_state->expand_to && !g_state->settings_animation_active);
+    assert(IsWindowVisible(g_state->general_tab) && !IsWindowVisible(g_state->results));
     SetWindowTextW(g_state->search, L"gaussian");
     populate_results();
     assert(SendMessageW(g_state->results, LB_GETCOUNT, 0, 0) > 0);

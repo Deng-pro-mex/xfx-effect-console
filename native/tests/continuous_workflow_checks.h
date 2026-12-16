@@ -107,7 +107,7 @@ static void check_continuous_workflow() {
     SendMessageW(filter, CB_SETCURSEL, 0, 0);
     SetFocus(g_state->preferences);
     SendMessageW(window, WM_COMMAND, kPreferencesId, 0);
-    expect(g_state->settings_visible && GetFocus() == edit, "opening settings allows immediate search");
+    expect(g_state->settings_visible && GetFocus() == g_state->general_tab && !IsWindowVisible(edit), "settings uses a dedicated header");
     SetFocus(g_state->preferences);
     SendMessageW(window, WM_COMMAND, kPreferencesId, 0);
     expect(!g_state->settings_visible && GetFocus() == edit, "closing settings restores the caret");

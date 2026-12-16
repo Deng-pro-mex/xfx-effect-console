@@ -5,9 +5,10 @@
 namespace ui_update_checks {
 // Keep an independent ID list: a missing field in the production handle reset list
 // must not make the regression silently stop checking that control.
-static constexpr std::array<int,19> settings_only_ids{{kRefreshId,kDictionaryId,kCountId,kHotkeyLabelId,
+static constexpr std::array<int,25> settings_only_ids{{kRefreshId,kDictionaryId,kCountId,kHotkeyLabelId,
     kHotkeyComboId,kImportId,kExportId,kImeModeId,kLightThemeId,kExportLogId,kSlotRowKeyId,kResultDigitKeyId,
-    kResultDigitHintId,kSlotRowCaptionId,kResultDigitCaptionId,kLibraryCaptionId,kImeCaptionId,kThemeCaptionId,kSlotRowHintId}};
+    kManageTabId,kSlotRowCaptionId,kResultDigitCaptionId,kLibraryCaptionId,kImeCaptionId,kThemeCaptionId,kGeneralTabId,kUpdateId,kGitHubId,
+    kOutsideCaptionId,kOutsideId,kBackupCaptionId,kSupportCaptionId}};
 static void assert_settings_absent() {
     assert(!g_state->settings_initialized);
     for (auto target : settings_control_targets()) assert(*target==nullptr);
@@ -16,11 +17,15 @@ static void assert_settings_absent() {
 static void assert_settings_complete(bool hidden) {
     assert(g_state->settings_initialized);
     const auto targets=settings_control_targets();
+    static_assert(targets.size() == settings_only_ids.size());
     for (size_t index=0;index<targets.size();++index) {
         const HWND control=*targets[index];
         assert(IsWindow(control) && GetParent(control)==g_state->window);
         assert(GetDlgItem(g_state->window,settings_only_ids[index])==control);
-        assert(reinterpret_cast<HFONT>(SendMessageW(control,WM_GETFONT,0,0))==g_state->font);
+        const auto id = settings_only_ids[index];
+        const bool hint = id == kCountId;
+        const HFONT expected = hint ? g_state->caption_font : g_state->font;
+        assert(expected && reinterpret_cast<HFONT>(SendMessageW(control, WM_GETFONT, 0, 0)) == expected);
         if (hidden) assert(!(GetWindowLongPtrW(control,GWL_STYLE)&WS_VISIBLE));
     }
     assert(SendMessageW(g_state->hotkey_combo,CB_GETCOUNT,0,0)>=static_cast<LRESULT>(kHotkeyChoices.size()));
@@ -32,19 +37,17 @@ static void assert_settings_complete(bool hidden) {
     assert(SendMessageW(g_state->ime_mode_combo,CB_GETCURSEL,0,0)==static_cast<int>(g_state->settings.ime_mode));
     assert(SendMessageW(g_state->light_theme,CB_GETCOUNT,0,0)==3);
     assert(SendMessageW(g_state->light_theme,CB_GETCURSEL,0,0)==static_cast<int>(g_state->settings.theme_mode));
-    assert(SendMessageW(g_state->slot_row_key,CB_GETCOUNT,0,0)==static_cast<LRESULT>(kShortcutChoices.size()));
-    assert(SendMessageW(g_state->result_digit_key,CB_GETCOUNT,0,0)==static_cast<LRESULT>(kShortcutChoices.size()));
-    assert(SendMessageW(g_state->slot_row_key,CB_GETCURSEL,0,0)==(g_state->settings.show_slot_row?modifier_combo_index(g_state->settings.slot_row_modifier):0));
-    assert(SendMessageW(g_state->result_digit_key,CB_GETCURSEL,0,0)==(g_state->settings.result_digit_shortcut?modifier_combo_index(g_state->settings.result_digit_modifier):0));
-    for (const auto pair : {std::pair<HWND,bool>{g_state->slot_row_key,true},{g_state->result_digit_key,false}}) {
-        for (size_t index=0;index<kShortcutChoices.size();++index) {
-            wchar_t text[128]{};assert(SendMessageW(pair.first,CB_GETLBTEXT,index,reinterpret_cast<LPARAM>(text))!=CB_ERR);
-            std::wstring expected=kShortcutChoices[index].label;
-            const bool other_enabled=pair.second?g_state->settings.result_digit_shortcut:g_state->settings.show_slot_row;
-            const auto& other_modifier=pair.second?g_state->settings.result_digit_modifier:g_state->settings.slot_row_modifier;
-            if (index==1) expected=L"1–9 已保留给第一排（请选择修饰键）";
-            else if (index>0 && other_enabled && other_modifier==kShortcutChoices[index].modifier) expected+=L"（已被另一组使用）";
-            assert(std::wstring(text)==expected);
+    assert(SendMessageW(g_state->outside_combo,CB_GETCOUNT,0,0)==2);
+    assert(SendMessageW(g_state->outside_combo,CB_GETCURSEL,0,0)==(g_state->settings.auto_close && !g_state->settings.fixed_window ? 0 : 1));
+    for (const auto combo : {g_state->slot_row_key, g_state->result_digit_key}) {
+        const bool slots = combo == g_state->slot_row_key;
+        const int selected = slots ? g_state->settings.show_slot_row : g_state->settings.result_digit_shortcut;
+        assert(SendMessageW(combo, CB_GETCOUNT, 0, 0) == 2 && SendMessageW(combo, CB_GETCURSEL, 0, 0) == selected);
+        for (int i : {0, 1}) {
+            wchar_t text[128]{}; assert(SendMessageW(combo, CB_GETLBTEXT, i, reinterpret_cast<LPARAM>(text)) != CB_ERR);
+            const auto expected = slots ? (i ? L"双排" : L"单排") :
+                (i ? L"按 1–9 应用搜索结果" : L"在搜索框输入数字");
+            assert(std::wstring_view(text) == expected);
         }
     }
     size_t effects=0,presets=0;
@@ -52,15 +55,15 @@ static void assert_settings_complete(bool hidden) {
     wchar_t expected_count[128]{},actual_count[128]{};
     swprintf_s(expected_count,L"%zu 个效果  ·  %zu 个预设",effects,presets);
     GetWindowTextW(g_state->count,actual_count,128);assert(std::wstring(actual_count)==expected_count);
-    for (HWND combo:{g_state->hotkey_combo,g_state->ime_mode_combo,g_state->light_theme,g_state->slot_row_key,g_state->result_digit_key}) {
+    for (HWND combo:{g_state->hotkey_combo,g_state->outside_combo,g_state->ime_mode_combo,g_state->light_theme,g_state->slot_row_key,g_state->result_digit_key}) {
         DWORD_PTR data=0;assert(GetWindowSubclass(combo,combo_face_proc,0xB005,&data));
         COMBOBOXINFO info{sizeof(info)};assert(GetComboBoxInfo(combo,&info));
         assert(IsWindow(info.hwndList) && GetPropW(info.hwndList,L"XFXComboPopupThemed"));
     }
-    for (HWND button:{g_state->refresh,g_state->dictionary,g_state->import_settings,g_state->export_settings,g_state->export_log_button})
+    for (HWND button:{g_state->refresh,g_state->dictionary,g_state->import_settings,g_state->export_settings,g_state->export_log_button,g_state->update_button,g_state->github_button})
         assert(g_state->button_hovers.find(button)!=g_state->button_hovers.end());
     for (HWND tool:{g_state->refresh,g_state->dictionary,g_state->hotkey_combo,g_state->import_settings,
-                   g_state->export_settings,g_state->ime_mode_combo,g_state->light_theme,g_state->slot_row_key,g_state->result_digit_key}) {
+                   g_state->export_settings,g_state->ime_mode_combo,g_state->light_theme,g_state->slot_row_key,g_state->result_digit_key,g_state->update_button,g_state->github_button,g_state->outside_combo,g_state->export_log_button}) {
         TOOLINFOW info{TTTOOLINFOW_V1_SIZE};info.hwnd=g_state->window;info.uId=reinterpret_cast<UINT_PTR>(tool);
         assert(SendMessageW(g_state->tooltip,TTM_GETTOOLINFOW,0,reinterpret_cast<LPARAM>(&info)));
         // GETTOOLINFO need not return an internal text pointer; GETTEXT requires
@@ -100,7 +103,7 @@ static void assert_primary_slots_complete(bool visible) {
         wchar_t tooltip_text[1024]{};info.lpszText=tooltip_text;
         SendMessageW(g_state->tooltip,TTM_GETTEXTW,std::size(tooltip_text),reinterpret_cast<LPARAM>(&info));
         const auto expected=L"第一排快捷槽 "+std::to_wstring(index+1)+L"："+label+
-            L" · 空槽点击绑定；有内容时单击应用，Shift+单击替换；右键更多";
+            L" · 松开鼠标绑定，Esc 取消";
         assert(std::wstring(tooltip_text)==expected);
     }
 }
@@ -174,11 +177,11 @@ static void check_settings_toggle() {
     ListMessages messages(list);
     for (int round = 0; round < 4; ++round) {
         for (bool opening : {true, false}) {
-            const HWND toolbar[] = {g_state->search, g_state->filter, g_state->capture, g_state->preferences};
+            const HWND toolbar[] = {g_state->search, g_state->filter, g_state->capture};
             RECT before_resize{}; GetClientRect(g_state->window, &before_resize);
-            RECT toolbar_bounds[4]{};
+            RECT toolbar_bounds[3]{};
             for (size_t i=0; i<std::size(toolbar); ++i) {
-                assert(IsWindowVisible(toolbar[i]));
+                assert(bool(IsWindowVisible(toolbar[i])) == opening);
                 GetWindowRect(toolbar[i], &toolbar_bounds[i]);
                 MapWindowPoints(nullptr, g_state->window, reinterpret_cast<POINT*>(&toolbar_bounds[i]), 2);
                 ValidateRect(toolbar[i], nullptr);
@@ -189,10 +192,8 @@ static void check_settings_toggle() {
             for (size_t i=0; i<std::size(toolbar); ++i) {
                 RECT bounds{}; GetWindowRect(toolbar[i], &bounds);
                 MapWindowPoints(nullptr, g_state->window, reinterpret_cast<POINT*>(&bounds), 2);
-                assert(IsWindowVisible(toolbar[i]) && EqualRect(&bounds, &toolbar_bounds[i]));
-                // Stationary native children must be queued by the production resize,
-                // not by a test helper that repaints the entire window before capture.
-                assert(GetUpdateRect(toolbar[i], nullptr, FALSE));
+                assert(bool(IsWindowVisible(toolbar[i])) == !opening && EqualRect(&bounds, &toolbar_bounds[i]));
+                if (!opening) assert(GetUpdateRect(toolbar[i], nullptr, FALSE));
             }
             pump();
             assert(g_state->settings_visible == opening);
@@ -585,8 +586,8 @@ static bool profile_cold_search_open(const std::vector<xfx::CatalogItem>& actual
         g_test_profile_enabled=false;
         const double cpu_elapsed=test_thread_cpu_ms()-cpu_start;
         assert(g_state->window==window && IsWindowVisible(window) && !g_state->settings_visible);
-        assert(g_test_primary_ensure_count==ensures+1 && g_test_settings_ensure_count==settings_ensures);
-        assert_primary_slots_complete(true);assert_settings_absent();
+        assert(g_test_primary_ensure_count==ensures && g_test_settings_ensure_count==settings_ensures);
+        assert_primary_slots_absent();assert_settings_absent();
         assert(!shortcut_list_mode() && !(GetWindowLongPtrW(g_state->results,GWL_STYLE)&LBS_MULTICOLUMN));
         assert(!IsWindow(home_list) && counters().recreate==before.recreate+1);
         assert(SendMessageW(g_state->results,LB_GETCOUNT,0,0)>16 && counters().search==before.search+1);
@@ -638,7 +639,7 @@ static bool profile_cold_settings_open(const std::vector<xfx::CatalogItem>& actu
     for (int iteration=-warmups;iteration<sample_count;++iteration) {
         g_test_profile_enabled=false;
         const HWND previous=g_state->window;
-        std::array<HWND,19> previous_controls{};
+        std::array<HWND,settings_only_ids.size()> previous_controls{};
         const auto previous_targets=settings_control_targets();
         for (size_t index=0;index<previous_controls.size();++index) previous_controls[index]=*previous_targets[index];
         SendMessageW(previous,WM_CLOSE,0,0);
@@ -696,7 +697,7 @@ static bool profile_cold_settings_open(const std::vector<xfx::CatalogItem>& actu
         std::cout<<"SAMPLE cold-settings-open sample="<<index+1<<" ms="<<result.samples[index]<<" thread_cpu_ms="<<result.thread_cpu[index]<<'\n';
     const bool within_budget=report_latency(result);
     if (!within_budget) std::cout<<"COLD_SETTINGS_OPEN_BUDGET_ONLY_FAILURE complete_groups=1 warmups=5 samples_per_group=30 real_catalog=1203; all functional invariants completed; all raw samples retained\n";
-    else std::cout<<"PASS cold settings first-open: all 19 controls/values themed, 35 real HWND reconstructions, p95<=50ms\n";
+    else std::cout<<"PASS cold settings first-open: all 25 controls/values themed, 35 real HWND reconstructions, p95<=50ms\n";
     return within_budget;
 }
 static void profile_real_catalog(const std::vector<xfx::CatalogItem>& actual_catalog) {

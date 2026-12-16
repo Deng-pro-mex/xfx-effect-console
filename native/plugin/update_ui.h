@@ -43,27 +43,19 @@ void apply_update_info(const xfx::UpdateInfo& info) {
     xfx::script_bridge().set_update_status(update_state_name(info.state), info.version);
     if (!g_state || !IsWindow(g_state->update_button)) return;
     const bool retry_download = info.state == xfx::UpdateInfo::Failed && info.failure == xfx::UpdateInfo::DownloadFailure;
-    const bool visible = !info.version.empty() && (info.state == xfx::UpdateInfo::Available ||
-        info.state == xfx::UpdateInfo::Downloading || info.state == xfx::UpdateInfo::Ready || retry_download);
+    const bool available = info.state == xfx::UpdateInfo::Available && !info.version.empty();
     const auto label = info.state == xfx::UpdateInfo::Downloading ? std::wstring(L"下载中…") :
         info.state == xfx::UpdateInfo::Checking ? std::wstring(L"检查中…") :
         info.state == xfx::UpdateInfo::Ready ? std::wstring(L"安装更新") :
         retry_download ? std::wstring(L"重试下载") :
         info.state == xfx::UpdateInfo::Failed ? std::wstring(L"重试检查") :
-        visible ? L"更新至 " + utf8_to_wide(info.version.c_str()) : std::wstring(L"检查更新");
+        available ? L"更新至 " + utf8_to_wide(info.version.c_str()) : std::wstring(L"检查更新");
     wchar_t old[128]{}; GetWindowTextW(g_state->update_button, old, 128);
     const bool label_changed = label != old;
     if (label_changed) SetWindowTextW(g_state->update_button, label.c_str());
     const bool enabled = info.state != xfx::UpdateInfo::Downloading && info.state != xfx::UpdateInfo::Checking;
     if ((IsWindowEnabled(g_state->update_button) != FALSE) != enabled) EnableWindow(g_state->update_button, enabled);
-    if (g_state->update_available != visible) {
-        g_state->update_available = visible;
-        // Layout owns visibility: settings always has an entry; home shows only actionable updates.
-        layout_controls(g_state->window);
-        RedrawWindow(g_state->window, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_NOERASE);
-    } else if (label_changed) {
-        InvalidateRect(g_state->update_button, nullptr, FALSE);
-    }
+    if (label_changed && IsWindowVisible(g_state->update_button)) InvalidateRect(g_state->update_button, nullptr, FALSE);
 }
 void refresh_update_ui() { apply_update_info(update_info()); }
 

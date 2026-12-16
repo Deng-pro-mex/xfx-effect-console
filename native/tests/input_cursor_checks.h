@@ -49,8 +49,7 @@ static void check_home_layout_restored() {
     assert(SendMessageW(g_state->filter,CB_GETCOUNT,0,0)==5);
     assert(SendMessageW(g_state->results,LB_GETCOUNT,0,0)==9);
     assert((GetWindowLongPtrW(g_state->results,GWL_STYLE)&LBS_MULTICOLUMN)!=0);
-    // The second, always-on strip is the one that must be visible on the home page; the
-    // first strip only appears together with search results.
+    // Only the home view owns permanent shortcut cells.
     for(HWND button:g_state->slot_row_buttons)assert(IsWindow(button));
     for(size_t index=0;index<g_state->slot_buttons.size();++index) {
         const HWND button=g_state->slot_buttons[index];
@@ -61,13 +60,13 @@ static void check_home_layout_restored() {
             assert(IsWindow(button) && !IsWindowVisible(button));
         }
     }
-    // Preserve the original real-button existence assertion after the first
-    // non-home ensure, then verify returning home hides rather than loses it.
+    const auto before = g_test_primary_ensure_count;
     SetWindowTextW(g_state->search,L"gaussian");populate_results();pump();
-    assert(g_state->primary_slots_initialized);
-    for(HWND button:g_state->slot_buttons)assert(IsWindow(button) && IsWindowVisible(button));
+    assert(g_test_primary_ensure_count == before);
+    for (auto& group : {g_state->slot_buttons, g_state->slot_row_buttons, g_state->layer_style_buttons})
+        for (HWND button : group) assert(!IsWindowVisible(button));
     SetWindowTextW(g_state->search,L"");populate_results();pump();
-    for(HWND button:g_state->slot_buttons)assert(IsWindow(button) && !IsWindowVisible(button));
+    for(HWND button:g_state->slot_buttons) assert(!IsWindowVisible(button));
     assert(shortcut_list_mode() && SendMessageW(g_state->results,LB_GETCOUNT,0,0)==9);
     for(int id:{1120,1140,1150,1151,1152,1153})assert(!IsWindow(GetDlgItem(g_state->window,id)));
     const auto search=toolbar_layout(g_state->window).search_surface;

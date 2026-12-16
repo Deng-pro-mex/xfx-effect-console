@@ -12,7 +12,7 @@ $arguments=@('/nologo','/utf-8','/std:c++20','/EHsc','/W4','/WX',
     "/I$msvc\include", "/I$kit\Include\$version\ucrt", "/I$kit\Include\$version\shared", "/I$kit\Include\$version\um",
     (Join-Path $ProjectRoot 'native\src\extendscript_bridge.cpp'),
     (Join-Path $ProjectRoot 'native\src\ui_theme.cpp'),
-    (Join-Path $ProjectRoot 'native\tests\extendscript_bridge_tests.cpp'), "/Fo$output\", "/Fe$binary", '/link', '/MANIFESTUAC:NO', 'user32.lib',
+    (Join-Path $ProjectRoot 'native\tests\extendscript_bridge_tests.cpp'), "/Fo$output\", "/Fe$binary", '/link', '/MANIFESTUAC:NO', 'user32.lib', 'gdi32.lib',
     "/LIBPATH:$msvc\lib\x64", "/LIBPATH:$kit\Lib\$version\um\x64", "/LIBPATH:$kit\Lib\$version\ucrt\x64")
 & "$msvc\bin\Hostx64\x64\cl.exe" @arguments
 if ($LASTEXITCODE -ne 0) { throw "Bridge test build failed: $LASTEXITCODE" }

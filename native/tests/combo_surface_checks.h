@@ -51,7 +51,9 @@ struct Trace {
 };
 static void choose(HWND combo,int index) {
     SendMessageW(combo,WM_KEYDOWN,VK_HOME,0);
-    for(int i=0;i<index;++i)SendMessageW(combo,WM_KEYDOWN,VK_DOWN,0);
+    for (int i = 1; i <= index; ++i) {
+        SendMessageW(combo, WM_KEYDOWN, VK_DOWN, 0);
+    }
 }
 } // namespace owned_combo_checks
 static void check_owned_combo_surfaces(const fs::path& directory) {
@@ -59,7 +61,7 @@ static void check_owned_combo_surfaces(const fs::path& directory) {
     const auto saved=g_state->settings;
     for(bool light:{false,true}) {
         set_light_theme(light);
-        for(HWND combo:{g_state->filter,g_state->light_theme,g_state->ime_mode_combo,g_state->hotkey_combo,g_state->slot_row_key,g_state->result_digit_key}) {
+        for(HWND combo:{g_state->filter,g_state->light_theme,g_state->outside_combo,g_state->ime_mode_combo,g_state->hotkey_combo,g_state->slot_row_key,g_state->result_digit_key}) {
             const bool settings=combo!=g_state->filter;
             if(g_state->settings_visible!=settings){SendMessageW(g_state->window,WM_COMMAND,kPreferencesId,0);pump();}
             const auto original=SendMessageW(combo,CB_GETCURSEL,0,0);
@@ -145,5 +147,5 @@ static void check_owned_combo_surfaces(const fs::path& directory) {
     SendMessageW(g_state->filter,WM_KEYDOWN,VK_RETURN,0);SendMessageW(g_state->filter,WM_CHAR,VK_RETURN,0);
     interaction_require(!combo_surface::window(g_state->filter),"translated Enter reopened popup");
     g_state->settings=saved;xfx::SettingsStore::save(g_test_settings_path,saved);
-    std::cout<<"PASS owned popup checks: 72 themed cancel cycles, 36 original-value commits without native selection/settings writes, changed selection saves once, ordered end/close notifications and reentrant close; compositor/AE physical input not verified\n";
+    std::cout<<"PASS owned popup checks: 84 themed cancel cycles, 42 original-value commits without native selection/settings writes, changed selection saves once, ordered end/close notifications and reentrant close; compositor/AE physical input not verified\n";
 }

@@ -5,6 +5,13 @@
 
 namespace xfx {
 inline Gdiplus::Color ui_color(COLORREF c) { return {255,GetRValue(c),GetGValue(c),GetBValue(c)}; }
+
+// Anchor the shortcut to the upper left of the painted face, independent of column width.
+inline RECT shortcut_corner(const RECT& face, int dpi) noexcept {
+    const auto side = MulDiv(14, dpi, 96);
+    return {face.left, face.top, face.left + side, face.top + side};
+}
+
 inline void rounded_path(Gdiplus::GraphicsPath& path, Gdiplus::RectF rect, float radius) {
     const float d=(std::min)(radius*2,(std::min)(rect.Width,rect.Height));
     path.AddArc(rect.X,rect.Y,d,d,180,90);
