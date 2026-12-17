@@ -84,6 +84,61 @@ int main() {
         require(read(fresh / L"Scripts/ScriptUI Panels/效果控制台.jsx") == "panel", "Chinese dockable panel missing");
         std::cout << "PASS native fresh install\n";
 
+        // Reproduce a legal 220-character target whose old stage could not be created.
+        const auto notice = fs::path(L"Plug-ins") / L"XFXNativeConsole.THIRD-PARTY-NOTICES.txt";
+        const auto overhead = (root / L"x" / L"Support Files" / notice).native().size() - 1;
+        const std::wstring padded(overhead < 220 ? 220 - overhead : 1, L'长');
+        const auto nearRoot = ae_fixture(root, padded.c_str());
+        const auto nearFile = nearRoot / notice;
+        auto collision = plan_change(nearFile, std::wstring(35, L'x'));
+        require(nearFile.native().size() >= 220 && collision.stage.native().size() >= 262 + 4, "long fixture did not cross MAX_PATH");
+        write_stage(collision, payload.notices);
+        auto competing = plan_change(nearFile, std::wstring(35, L'x'));
+        bool collisionRejected = false;
+        try { write_stage(competing, payload.plugin); } catch (const std::exception&) { collisionRejected = true; }
+        require(collisionRejected && !competing.stage_owned && read(collision.stage) == "MIT", "foreign stage overwritten");
+        put(collision.backup, "previous");
+        collisionRejected = false;
+        try { move_install_file(collision.stage, collision.backup); } catch (const std::exception&) { collisionRejected = true; }
+        require(collisionRejected && read(collision.backup) == "previous" && read(collision.stage) == "MIT", "foreign backup overwritten");
+        fs::remove(collision.stage); fs::remove(collision.backup);
+        std::cout << "PASS exclusive stage and backup, unprefixed stage length=" << nearFile.native().size() + 42 << "\n";
+
+        auto deep = root / L"中文项目 长路径";
+        while (deep.native().size() < 300) deep /= L"工作站-安装目录";
+        deep /= L"Support Files";
+        const auto ioDeep = installer_io_path(deep);
+        fs::create_directories(ioDeep / L"Plug-ins");
+        put(ioDeep / L"AfterFX.exe", "fixture");
+        const auto deepLog = deep / L"本地记录" / L"install.log";
+        append_install_log(deepLog, L"fixture");
+        require(read(installer_io_path(deepLog)).find("fixture") != std::string::npos, "deep log unavailable");
+        std::vector<fs::path> deepFound;
+        add_candidate(deepFound, deep / L"Plug-ins"); add_candidate(deepFound, deep);
+        require(deepFound.size() == 1, "deep AE discovery failed");
+        install_files({nearRoot, deep}, payload);
+        const auto deepDict = ioDeep / L"Plug-ins" / L"XFXNativeConsole.aliases.default.tsv";
+        const auto deepUser = ioDeep / L"Plug-ins" / L"XFXNativeConsole.aliases.tsv";
+        put(deepUser, "personal");
+        require(read(installer_io_path(nearFile)) == "MIT" && read(ioDeep / notice) == "MIT", "long installation missing notices");
+        const auto nearIO = installer_io_path(nearRoot, MAX_PATH);
+        const auto nearBefore = tree_snapshot(nearIO), deepBefore = tree_snapshot(ioDeep);
+        const auto deepLock = CreateFileW(deepDict.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+        require(deepLock != INVALID_HANDLE_VALUE, "deep file lock failed");
+        bool upgradeBlocked = false, uninstallBlocked = false;
+        try { install_files({nearRoot, deep}, payload); } catch (const std::exception&) { upgradeBlocked = true; }
+        try { uninstall_files({nearRoot, deep}); } catch (const std::exception&) { uninstallBlocked = true; }
+        CloseHandle(deepLock);
+        require(upgradeBlocked && uninstallBlocked && tree_snapshot(nearIO) == nearBefore && tree_snapshot(ioDeep) == deepBefore,
+            "deep rollback changed files");
+        auto updated = payload; updated.notices = {'v', '2'};
+        install_files({nearRoot, deepFound.front()}, updated);
+        require(read(installer_io_path(nearFile)) == "v2" && read(ioDeep / notice) == "v2", "deep upgrade failed");
+        require(uninstall_files({nearRoot, deepFound.front()}) == 8 && read(deepUser) == "personal", "deep uninstall touched user data");
+        require(uninstall_files({nearRoot, ioDeep}) == 0, "deep uninstall not idempotent");
+        std::cout << "PASS long install, upgrade, locked rollback, uninstall, preserved personal data, target length="
+            << (deep / notice).native().size() << "\n";
+
         const auto upgrade = ae_fixture(root, L"upgrade");
         put(upgrade / L"Plug-ins/XFXNativeConsole.aex", "old");
         put(upgrade / L"Plug-ins/XFXNativeConsole.aliases.tsv", "custom");
@@ -271,7 +326,7 @@ int main() {
         require(!confirm_update_install(L"fixture", [] { return false; },
             [](LPCWSTR, LPCWSTR, UINT) { return IDNO; }), "installation did not require final consent");
         std::cout << "PASS update handoff waits, cancels and separately confirms without touching AE\n";
-        fs::remove_all(root);
+        fs::remove_all(installer_io_path(root, MAX_PATH));
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "FAIL " << error.what() << '\n';

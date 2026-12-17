@@ -31,6 +31,7 @@ for p in (root / 'installer').rglob('*'):
     if p.is_file() and 'obj-installer' not in rel.parts and p.suffix.lower() in ['.cpp', '.rc', '.manifest', '.jsx', '.tsv', '.txt', '.cmd', '.md']:
         files.append(rel)
 script_names = ['build-native-plugin.ps1', 'build-installer-exe.ps1', 'build-effect-console-release.ps1',
+    'build-effect-diagnostics.ps1',
     'check-ae-sdk.ps1', 'install-native-plugin.ps1', 'test-native-installer.ps1', 'test-native-installer-cpp.ps1',
     'test-effect-console-lifecycle.ps1', 'test-installer-exe.ps1', 'test-installer-payloads.ps1',
     'test-ae-process-detection.ps1', 'scriptui-toolbar-tests.cjs', 'capture-dispatch-tests.cjs', 'package-effect-console-source.py',

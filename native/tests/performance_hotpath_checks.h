@@ -259,6 +259,7 @@ static void check_apply_idle_handoff() {
     // A queued unrelated message must not be drained by run_pending_apply_on_idle.
     constexpr UINT sentinel=WM_APP+0x1FF;
     assert(PostMessageW(window,sentinel,0,0));
+    for (int i = 1; i < kRequiredClearStreak; ++i) assert(!run_pending_apply_on_idle());
     assert(run_pending_apply_on_idle());
     MSG message{};assert(PeekMessageW(&message,window,sentinel,sentinel,PM_REMOVE));
     assert(g_pending_applies.empty() && !g_state->applying_item && IsWindowVisible(window));

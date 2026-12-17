@@ -1,6 +1,24 @@
 # 效果控制台源码
 
-## 1.5.85 · 平滑小字和细线图标
+## 1.5.87 · 跨电脑兼容版（Windows x64，本地候选，未发布）
+
+- 按本机 AE 实际提供的接口调用，不按电脑型号猜版本。只有明确缺少某版接口才尝试旧表；接口损坏或调用出错不换路重做。
+- 交还焦点后重新读取合成和图层编号。脚本没有 `Layer.id` 的旧版 AE 只在原生编号核对通过时，使用同次回调的当前层序号复核；不靠上次位置找层，不用位置恢复空选或重试。
+- 按精确标识核对本机效果。跳过单条损坏的目录记录；发现同一标识对应多个名称或分类则停止。已经开始写入但无法确认结果时不继续下一层、不自动重做。
+- 跟随 Windows 的文档目录；无法取得目录时使用本地应用数据目录。配置读取出错则保留原文件，本次暂不保存。重新打开时会再次尝试读取。
+- 在安装、升级、回滚、卸载时分别处理完整路径，包含备份和临时文件后缀。遇到同名临时文件或备份不覆盖。无需为安装器修改系统长路径策略；这不代表 AE 和其他厂商的插件能读取任意长度的路径。
+
+### 可选的本地诊断
+
+`EffectConsole-Diagnostics.exe` 只读已有记录，在同目录新建文本摘要，不会自动发送。诊断不是使用或安装的前提，不需要重新触发故障。
+
+- 在 Windows 事件里查询近 14 天最多 12 条匹配的 AfterFX 崩溃和无响应记录。列出本机时间、版本、故障模块、异常码、偏移和进程号；字段可能缺失。故障模块是线索，不是根因。
+- 从控制台主日志和备用日志各取最近 1 MiB 内最多 60 条白名单记录，加最近加载版本。兼容 1.5.85；不复制自由文本、路径、图层名或效果名。异步日志可能缺尾，不能把缺少结束记录当成崩溃证明。
+- 只构建诊断工具可运行 `scripts/build-effect-diagnostics.ps1`；输出在 `native/build/diagnostics`。`--self-test` 检查脱敏和进程号转换，`--stdout` 仅打印摘要。
+
+如需安装，保存工程并退出 AE。默认安装器处理所有检测到的有效 AE 目录；多版本机器可用 `--target` 指定单个 `Support Files` 目录。
+
+## 上一个公开版本 · 1.5.85
 
 [下载 Windows x64 安装包](https://github.com/Deng-pro-mex/xfx-effect-console/releases/download/effect-console-v1.5.85/EffectConsoleInstaller-1.5.85.exe) · [版本说明](https://github.com/Deng-pro-mex/xfx-effect-console/releases/tag/effect-console-v1.5.85) · [源码包](https://github.com/Deng-pro-mex/xfx-effect-console/releases/download/effect-console-v1.5.85/EffectConsole-1.5.85-source.zip) · [SHA-256 校验清单](https://github.com/Deng-pro-mex/xfx-effect-console/releases/download/effect-console-v1.5.85/SHA256SUMS.txt)
 
@@ -22,7 +40,7 @@
 
 焦点在页签时，按 ← / → 切页。Tab / Shift+Tab 在可见且可用的项目间移动。下拉框按 Enter 展开或确认，Esc 先取消未确认的选择。Ctrl+F 回到搜索并选中搜索词。搜索页的 Tab 仍切换筛选。
 
-本版通过独立窗口与模拟宿主测试，已核对 AE 2025 的安装文件。未在真实 AE 工程中验证显示和图层操作。
+上面的公开下载与安装核对对应 1.5.85。1.5.87 的隔离测试不代表已在真实 AE 或出现闪退的电脑上通过。
 
 ### 连续操作
 
@@ -31,7 +49,7 @@
 - 工具栏会等 AE 实际执行再反馈，区分成功、部分完成和失败。队列满时拒绝新请求，保留已经接受的操作。
 - AE 对话框未关闭、输入法仍在组词、正在拖动或选槽时先等待。收到已执行的结果后不因错误文本再次应用。
 - 切到其他应用后，即使 AE 刚好处理完，控制台也不会跳回来抢输入。回到 AE 后用原快捷键再次打开。
-- AE 确实有对话框时继续等待；没有对话框、脚本服务却连续 20 秒不可用时，报告本次未执行，不在恢复后补跑。
+- 从入队起 3 秒后不再向 AE 提交旧操作。只有确认脚本尚未开始且原合成和完整选层仍能核实时，才允许间隔至少 220 毫秒重试一次。结果不明或已有部分完成时请先检查图层，不要反复点击。3 秒不是强行中断已进入 AE 的同步调用。
 
 ### 快捷操作（包含 1.5.76 未单独发布的改进）
 
@@ -48,7 +66,9 @@
 
 用 `scripts/run-native-ui-tests.ps1 -Background -Check --search-throughput` 测 1,203 项实库输入，`--preset-throughput` 测合成 10,000 项预设的收窄与回删。两项各预热 6 次、采样 60 次，分别报告同步编辑耗时与消息泵、绘制、GdiFlush 完成耗时。`--search-navigation` 检查所见即所选、空槽绑定、输入法与搜索现场恢复。以上是独立原生窗口测试，不含 AE 宿主及实际显示延时。
 
-用 `--continuous-workflow` 检查连续应用、中文组词、队列、脚本回退与焦点，`--owned-combo` 核对下拉选择的事件顺序，`--recent-survives` 验证关闭并重建窗口后的最近记录。测试使用真实 Windows 控件和模拟宿主，不是对用户工程的操作。
+用 `scripts/run-native-ui-tests.ps1 -Background -Check --host-compatibility` 模拟启动失败、144 组接口组合、替换同位置图层、缺少目录、无效配置和同名不同标识。用 `scripts/run-ae-script-tests.ps1` 在独立脚本环境核对写入失败和旧版选层。这些不是 144 台电脑，也不覆盖第三方插件的本机代码。
+
+用 `--continuous-workflow` 检查连续应用、中文组词、队列、脚本拒绝与焦点；`--apply-compatibility` 检查普通效果不绕过可添加性校验；`--apply-faults` 模拟选择读取失败、回执丢失、重入和模态拒绝。`--owned-combo` 核对下拉选择的事件顺序，`--recent-survives` 验证关闭并重建窗口后的最近记录。仅使用独立 Windows 控件和模拟宿主。
 
 退出 AE 后，可用 `--preferences` 检查设置导航、开关、旧配置和写入失败。用 `--home-navigation` 检查首格、两排、长按 Tab、可见编号、松开和失焦。连续操作测试示例： `powershell.exe -NoProfile -File scripts/run-native-ui-tests.ps1 -Background -Check --continuous-workflow`。此模式只接受指定的独立测试，使用从不切到前台的独立窗口环境；未支持的用例或隔离失败直接退出，不回退到当前桌面。系统输入法和实际 AE 工程仍需单独验收。
 

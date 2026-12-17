@@ -7,7 +7,9 @@ static void check_continuous_workflow() {
     g_test_force_modal = false;
     g_test_scripting_available = true;
     g_test_keyboard_modifiers = 0;
-    g_test_native_apply = xfx::ScriptReply{true, false, 2, ""};
+    g_test_apply_target = {42, {101, 102}};
+    g_test_apply_clock = 50000;
+    g_test_script_reply = xfx::ScriptReply{true, false, 2, ""};
     g_first_idle_tick = GetTickCount64() - kStartupSettleMs - 10;
     auto& bridge = xfx::script_bridge();
     bridge.set_available(true);
@@ -125,16 +127,16 @@ static void check_continuous_workflow() {
            bridge.status(composing).starts_with("XFX1	PENDING	"), "IME composition postpones handoff without dropping work");
     SendMessageW(edit, WM_IME_ENDCOMPOSITION, 0, 0); drain();
     assert(bridge.status(composing).starts_with("XFX1	OK	"));
-    // Native declines before touching a layer. No invocation until the fallback can run.
-    g_test_scripting_available = false; g_test_native_apply_decline = true;
+    // No host mutation until the per-machine scripting service is ready.
+    g_test_scripting_available = false;
     g_test_before_script = count_test_script_calls; g_test_script_calls = 0;
     g_test_script_reply = decode_host_script("PARTIAL\t1\tmodal dialog on second layer", "", false);
     const auto fallback = shortcut();
     for (int i = 0; i < 6; ++i) tick();
     SendMessageW(window, WM_APP + 3, 0, 0);
-    expect(IsWindow(window) && g_state->applying_item && !IsWindowVisible(window) && !g_test_script_calls &&
-           g_pending_applies.size() == 1 && g_pending_applies.front().native_match_name.empty() &&
-           bridge.status(fallback).starts_with("XFX1	PENDING	"), "hidden fallback waits for scripting without destroying its owner");
+    expect(IsWindowVisible(window) && !g_state->applying_item && !g_test_script_calls &&
+           g_pending_applies.size() == 1 && !g_pending_applies.front().effect.empty() &&
+           bridge.status(fallback).starts_with("XFX1\tPENDING\t"), "script outage keeps the palette visible, no direct effect calls");
     g_test_scripting_available = true; drain();
     expect(g_test_script_calls == 1 && IsWindowVisible(window) && bridge.status(fallback).find("	partial	") != std::string::npos,
            "partial script success is never replayed");
@@ -142,9 +144,9 @@ static void check_continuous_workflow() {
     // A scripting outage without an AE dialog must not strand a hidden palette or ScriptUI.
     const auto unavailable = shortcut();
     for (int i = 0; i < 6; ++i) tick();
-    assert(g_pending_applies.size() == 1 && !IsWindowVisible(window));
+    assert(g_pending_applies.size() == 1 && IsWindowVisible(window));
     const auto calls_before = g_test_script_calls;
-    g_pending_applies.front().unavailable_since = GetTickCount64() - kModalRetryBudgetMs - 1;
+    *g_test_apply_clock += kApplyLifetimeMs;
     tick();
     expect(g_pending_applies.empty() && !g_state->applying_item && IsWindowVisible(window) &&
            bridge.status(unavailable).starts_with("XFX1\tERROR\t") && g_test_script_calls == calls_before,
@@ -158,19 +160,22 @@ static void check_continuous_workflow() {
            !decode_host_script("OK\t2", "modal dialog", true).pending &&
            decode_host_script("", "cannot run a script while a modal dialog is waiting", true).pending,
            "only a refusal before script execution can retry");
-    g_test_script_reply = decode_host_script("modal dialog", "", false);
+    g_test_script_reply = decode_host_script("", "After Effects错误: 当模式对话框正在等待回应时，无法运行脚本。", false);
     const auto timed = shortcut();
-    for (int i = 0; i < 4; ++i) tick();
-    assert(g_pending_applies.size() == 1 && g_pending_applies.front().deferred_since);
-    g_pending_applies.front().deferred_since = GetTickCount64() - kModalRetryBudgetMs - 1;
+    for (int i = 0; i < kRequiredClearStreak * 2; ++i) tick();
+    assert(g_pending_applies.size() == 1 && g_pending_applies.front().retry_at);
+    const auto before_expiry = g_test_script_calls;
+    *g_test_apply_clock += kApplyLifetimeMs;
     drain();
-    expect(bridge.status(timed).starts_with("XFX1\tERROR\t") && IsWindowVisible(window), "retry budget restores palette and reports failure");
+    expect(bridge.status(timed).starts_with("XFX1\tERROR\t") && IsWindowVisible(window) &&
+           g_test_script_calls == before_expiry, "timeout restores the palette without a last stale script call");
     const auto independent = shortcut();
-    for (int i = 0; i < 4; ++i) tick();
-    assert(!g_pending_applies.empty() && g_pending_applies.front().deferred_since);
+    for (int i = 0; i < kRequiredClearStreak * 2; ++i) tick();
+    assert(!g_pending_applies.empty() && g_pending_applies.front().retry_at);
+    *g_test_apply_clock += kRetryDelayMs;
     g_test_script_reply = decode_host_script("OK\t2", "", false); drain();
     expect(bridge.status(independent).starts_with("XFX1\tOK\t"), "next action has its own retry budget");
-    g_test_script_reply.reset(); g_test_before_script = nullptr; g_test_native_apply_decline = false;
+    g_test_before_script = nullptr;
     const auto id = shortcut();
     expect(bridge.status(id).starts_with("XFX1\tPENDING\t"), "shortcut stays pending until host result");
     drain();
@@ -193,10 +198,10 @@ static void check_continuous_workflow() {
     g_test_hotkey_foreground_process = initial_owner;
     show_console();
     expect(IsWindowVisible(window) && GetFocus() == edit, "explicit summon restores search after switching back");
-    g_test_native_apply = xfx::ScriptReply{false, false, 0, "no layers"};
+    g_test_script_reply = xfx::ScriptReply{false, false, 0, "no layers"};
     const auto failed = shortcut(); drain();
     expect(bridge.status(failed).find("\thost_error\tno layers") != std::string::npos, "host failure reaches toolbar");
-    g_test_native_apply = xfx::ScriptReply{true, true, 1, "one locked layer"};
+    g_test_script_reply = xfx::ScriptReply{true, true, 1, "one locked layer"};
     const auto partial = shortcut(); drain();
     expect(bridge.status(partial).find("\tpartial\t") != std::string::npos &&
            bridge.status(partial).find("one locked layer") != std::string::npos, "partial apply preserves count and failure");
@@ -209,7 +214,7 @@ static void check_continuous_workflow() {
     SendMessageW(window, WM_CLOSE, 0, 0);
     assert(!g_state->window);
     // A toolbar action without an open console may build a hidden model but must never pop it up.
-    g_test_native_apply = xfx::ScriptReply{true, false, 1, ""};
+    g_test_script_reply = xfx::ScriptReply{true, false, 1, ""};
     const auto hidden = shortcut(); drain();
     const HWND owner = g_state->window;
     expect(IsWindow(owner) && !IsWindowVisible(owner) && bridge.status(hidden).starts_with("XFX1	OK	"),
@@ -217,5 +222,6 @@ static void check_continuous_workflow() {
     SendMessageW(owner, WM_APP + 3, 0, 0);
     assert(!g_state->window);
     g_test_keyboard_modifiers.reset();
+    g_test_apply_clock.reset(); g_test_apply_target = {}; g_test_script_reply.reset();
     assert(errors == 0);
 }

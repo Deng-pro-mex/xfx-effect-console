@@ -63,7 +63,7 @@ static void check_apply_lifecycle() {
             execute_slot(0);
         } else {
             // Exercise the real mouse transaction: the list must not paint a
-            // native pressed frame between button down and ApplyPresentation.
+            // native pressed frame between button down and the host handoff.
             SendMessageW(g_state->results, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(12, 4));
             assert(GetFocus() == g_state->results);
             // While the button is held the list must not paint a native pressed frame.
@@ -71,12 +71,12 @@ static void check_apply_lifecycle() {
             SendMessageW(g_state->results, WM_LBUTTONUP, 0, MAKELPARAM(12, 4));
         }
         pump();
-        // The apply runs on the AEGP idle hook. It may take the AEGP native path, which runs
-        // no ExtendScript, so counting script calls is not the contract any more.
+        // Enter, slot and mouse must all execute exactly one checked script.
         const bool still_visible_before = IsWindowVisible(g_state->window) != FALSE;
         drain_idle_applies();
         pump();
         assert(still_visible_before);   // the palette never disappeared before the call
+        assert(apply_observed_calls == 1 && g_test_last_script.find("canAddProperty") != std::string::npos);
         // 1.5.74: a successful apply KEEPS the palette open so one summon can apply several
         // effects in a row. The runner still hides it during the host call (no flash), and
         // the IME session is balanced either way.
@@ -87,13 +87,13 @@ static void check_apply_lifecycle() {
         // The session must still be balanced when the palette finally closes, which the
         // dedicated IME checks cover.
         // Applying again without re-summoning must work: that is the point of staying open.
-        // The second apply may take the AEGP native path (no script observer), so the
-        // contract to assert is that the palette is still there and nothing is left busy.
+        // A second apply must pass exactly once through the same boundary.
         g_test_script_reply = xfx::ScriptReply{true, false, 1, ""};
         SendMessageW(g_state->search, WM_KEYDOWN, VK_RETURN, 0);
         pump();
         drain_idle_applies();
         pump();
+        assert(apply_observed_calls == 2);
         assert(g_state->window && IsWindowVisible(g_state->window));
         assert(!g_state->applying_item);
         assert(g_state->modal_depth == 0);
@@ -110,10 +110,6 @@ static void check_apply_lifecycle() {
         g_test_script_reply = xfx::ScriptReply{false, partial, partial ? 1u : 0u, "test apply failure"};
         apply_observed_calls = 0;
         g_test_before_script = observe_apply_script_boundary;
-        // This case asserts how a FAILED SCRIPT is reported. Plain effect applies prefer the
-        // AEGP suite now, so make the native path decline first (the harness has no real
-        // host): try_native_apply_effect returns nullopt and the script path runs.
-        g_test_native_apply_decline = true;
         SendMessageW(g_state->search, WM_KEYDOWN, VK_RETURN, 0);
         pump();
         drain_idle_applies();
@@ -122,7 +118,6 @@ static void check_apply_lifecycle() {
         // A failed apply keeps a palette on screen so the user still sees the search.
         // Identity is not the contract here: the runner hides the palette for the host
         // call and may recreate it.
-        g_test_native_apply_decline = false;
         assert(g_state->window && IsWindowVisible(g_state->window));
         assert(g_state->modal_depth == 0);
         wchar_t status[256]{};

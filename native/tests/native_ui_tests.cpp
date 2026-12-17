@@ -122,18 +122,7 @@ static void save_test_preview(HWND window, const fs::path& destination) {
 // Runs the staged apply queue exactly as the host does: the AEGP idle hook is the only
 // context that is allowed to touch AE scripting now, so the test must drive it too.
 static void drain_idle_applies(int rounds = 240) {
-    // Standalone harness: there is no AE, so the host probe would report "unavailable"
-    // and the runner would hold the job for its 20 s safety valve. A throwaway basic
-    // suite makes the probe fail open, exactly like the real plugin when the probe
-    // itself cannot run.
-    SPBasicSuite stand_in{};
-    stand_in.AcquireSuite = [](const char*, int, const void**) -> SPErr { return -1; };
-    stand_in.ReleaseSuite = [](const char*, int) -> SPErr { return 0; };
-    auto* saved_basic = g_basic;
-    g_basic = &stand_in;
     g_pending_apply_since = 0;
-    struct RestoreBasic { SPBasicSuite* saved; ~RestoreBasic() { g_basic = saved; } }
-        restore_basic{saved_basic};
     // The runner holds work for kStartupSettleMs and then needs kRequiredClearStreak
     // consecutive clear idles, so a handful of pumps is not enough; keep ticking until
     // the queue actually drains or the budget is spent.
@@ -315,6 +304,8 @@ static void check_button_hover(HWND button) {
 #include "search_navigation_checks.h"
 #include "performance_hotpath_checks.h"
 #include "continuous_workflow_checks.h"
+#include "apply_fault_checks.h"
+#include "host_compatibility_checks.h"
 #include "style_console_checks.h"
 #include "preferences_checks.h"
 #include "home_navigation_checks.h"
@@ -352,10 +343,11 @@ static int background_fixture(int argc, wchar_t** argv) {
         L"--filter-surface", L"--hotpath-surfaces",
         L"--esc-clears-before-closing", L"--slot-row-alt-fires", L"--slot-row-click-bind",
         L"--apply-keeps-palette-open", L"--recent-survives", L"--idle-handoff",
-        L"--apply-lifecycle", L"--native-apply-no-scripting", L"--apply-script-shape",
+        L"--apply-lifecycle", L"--apply-compatibility", L"--apply-script-shape",
         L"--ime-pending-restore", L"--ime-retry", L"--ime-target-restore",
         L"--search-throughput", L"--preset-throughput",
         L"--first-apply-waits", L"--modal-blocks-before-call", L"--no-forced-run", L"--modal-text",
+        L"--first-apply-no-error", L"--apply-faults", L"--host-compatibility",
     };
     if (std::find(std::begin(allowed), std::end(allowed), check) == std::end(allowed)) {
         std::cerr << "Not a background-safe fixture\n";
@@ -422,6 +414,7 @@ int wmain(int argc, wchar_t** argv) {
     fs::create_directories(directory);
     g_test_settings_path = directory / L"settings.ini";
     SetEnvironmentVariableW(L"XFX_THUMBNAIL_CACHE_DIR", (directory / L"thumbnail-cache").c_str());
+    if (argc > 2 && std::wstring_view(argv[2]) == L"--host-compatibility") host_compatibility::check_startup();
     std::vector<xfx::CatalogItem> real_ui_update_catalog;
     {
         const auto source = fs::path(utf8_to_wide(__FILE__)).parent_path().parent_path().parent_path();
@@ -598,6 +591,8 @@ int wmain(int argc, wchar_t** argv) {
         }
         if(check==L"--hotpath-surfaces")check_reused_hotpath_surfaces();
         else if(check==L"--idle-handoff")check_apply_idle_handoff();
+        else if(check==L"--apply-faults") apply_faults::check();
+        else if(check==L"--host-compatibility") host_compatibility::check();
         else if(check==L"--continuous-workflow") check_continuous_workflow();
         else if(check==L"--style-console") check_style_console(regression_artifacts);
         else if(check==L"--preferences") check_preferences(regression_artifacts);
@@ -796,9 +791,10 @@ int wmain(int argc, wchar_t** argv) {
             g_pending_applies.clear();
             g_test_script_calls = 0;
             g_test_before_script = count_test_script_calls;
-            g_test_script_reply = decode_host_script("错误: 当模式对话框正在等待回应时，无法运行脚本。", "", false);
+            g_test_script_reply = decode_host_script("", "After Effects错误: 当模式对话框正在等待回应时，无法运行脚本。", false);
             assert(g_test_script_reply->pending);
-            g_test_native_apply_decline = true; // force the script branch under test
+            g_test_apply_target = {42, {101}};
+            g_test_apply_clock = 50000;
             g_first_idle_tick = GetTickCount64() - 60000;
             g_pending_apply_since = 0;
             g_apply_clear_streak = 0;
@@ -817,7 +813,8 @@ int wmain(int argc, wchar_t** argv) {
             assert(g_test_message_box_count == 0);
             assert(first_status.find(L"失败") == std::wstring::npos);
             assert(!g_pending_applies.empty());
-            assert(g_test_script_calls >= 1 && g_pending_applies.front().deferred_since != 0);
+            assert(g_test_script_calls == 1 && g_pending_applies.front().retry_at != 0);
+            *g_test_apply_clock += kRetryDelayMs;
 
             // Apply #2: the host is ready and the same request succeeds.
             g_test_script_reply = xfx::ScriptReply{true, false, 1, "ok"};
@@ -830,7 +827,7 @@ int wmain(int argc, wchar_t** argv) {
             pump_for(150);
             std::cout << "  after the host clears: script_calls=" << g_test_script_calls
                       << " queued=" << g_pending_applies.size() << "\n";
-            assert(g_test_script_calls >= 2);
+            assert(g_test_script_calls == 2);
             assert(g_pending_applies.empty() && !g_state->applying_item && IsWindowVisible(g_state->window));
             GetWindowTextW(g_state->status, status, 512);
             assert(std::wstring(status).find(L"已应用到 1 个图层") != std::wstring::npos);
@@ -2633,10 +2630,8 @@ int wmain(int argc, wchar_t** argv) {
             death_hook(nullptr, reinterpret_cast<AEGP_DeathRefcon>(g_state));
             return 0;
         }
-        else if (check == L"--native-apply-no-scripting") {
-            // A real session blocked 83 s inside AEGP_ExecuteScript and then raised AE's
-            // modal-script dialog. Adding one effect does not need scripting at all, so the
-            // AEGP layer suite is used and a script must never be run for that case.
+        else if (check == L"--apply-compatibility") {
+            // Never bypass the script safety gates on another machine.
             show_console();
             SetWindowTextW(g_state->search, L"gao");
             populate_results();
@@ -2649,27 +2644,20 @@ int wmain(int argc, wchar_t** argv) {
             g_apply_clear_streak = 0;
             g_test_scripting_available = false;
             g_test_last_script.clear();
-            xfx::ScriptReply native_success{true, false, 2, ""};
-            g_test_native_apply = native_success;
-            execute_selected();
-            assert(!g_pending_applies.empty());
-            std::cout << "  native_match queued=" << (!g_pending_applies.empty() &&
-                !g_pending_applies.front().native_match_name.empty() ? 1 : 0) << "\n";
-            assert(!g_pending_applies.empty());
-            assert(!g_pending_applies.front().native_match_name.empty());
-            bool ran = false;
-            for (int tick = 0; tick < 12 && !ran; ++tick) ran = run_pending_apply_on_idle();
-            g_test_native_apply.reset();
-            g_test_scripting_available.reset();
-            // Other work (the IME hand-off) may legitimately run a script; what must never
-            // happen is the APPLY script reaching the host, because that is the call that
-            // blocks for 83 s and raises AE's modal dialog.
-            const bool apply_script_ran = g_test_last_script.find("Effect Parade") != std::string::npos;
-            std::cout << "  applied=" << (ran ? 1 : 0)
-                      << " apply_script=" << (apply_script_ran ? 1 : 0) << "\n";
-            assert(ran);
-            assert(!apply_script_ran);
-            std::cout << "PASS a plain effect apply never runs a script\n";
+            g_test_apply_target = {71, {17, 19}};
+            g_test_script_reply = xfx::ScriptReply{true, false, 2, ""};
+            g_test_script_calls = 0; g_test_before_script = count_test_script_calls;
+            assert(execute_selected());
+            for (int i = 0; i < 12; ++i) assert(!run_pending_apply_on_idle());
+            assert(!g_test_script_calls && g_test_last_script.empty() && IsWindowVisible(g_state->window));
+            assert(g_pending_applies.size() == 1 && !g_pending_applies.front().effect.empty());
+            g_test_scripting_available = true;
+            for (int i = 0; i < 12 && !g_pending_applies.empty(); ++i) run_pending_apply_on_idle();
+            assert(g_pending_applies.empty() && g_test_script_calls == 1);
+            for (auto check_text : {"app.effects", "expectedComp = 71, expected = [17,19]", "layer.locked",
+                                    "canAddProperty(matchName)", "added.matchName !== matchName"})
+                assert(g_test_last_script.find(check_text) != std::string::npos);
+            std::cout << "PASS effect waits for the host and applies once via checked matchName and selected IDs\n";
             death_hook(nullptr, reinterpret_cast<AEGP_DeathRefcon>(g_state));
             return 0;
         }
@@ -3082,24 +3070,20 @@ int wmain(int argc, wchar_t** argv) {
             return 0;
         }
         else if (check == L"--no-forced-run") {
-            // The apply queue must never force a script through a modal loop. The old code
-            // ran it anyway after 20 seconds; that call is exactly what AE answers with its
-            // own error dialog, which was the first-use popup.
+            // Never call through a modal loop; stale requests must not outlive the dialog.
             assert(g_pending_applies.empty());
             stage_apply("return 'x';", L"", false, true);
             assert(g_pending_applies.size() == 1);
             // Pretend the host is unreachable and let the clock run past the old valve.
             g_test_force_modal = true;
-            g_pending_apply_since = GetTickCount64() - 60000;
+            g_pending_applies.front().queued -= kApplyLifetimeMs;
             g_first_idle_tick = GetTickCount64() - 60000;
             const bool ran = run_pending_apply_on_idle();
-            g_test_force_modal.reset();
-            assert(!ran);                       // must still be waiting
-            assert(g_pending_applies.size() == 1);  // and must still hold the request
-            assert(g_test_last_script.empty());     // nothing was executed
-            g_pending_applies.clear();
-            g_pending_apply_since = 0;
-            std::cout << "PASS a queued apply waits out a modal loop instead of forcing it\n";
+            assert(ran && g_pending_applies.empty()); // expired, not executed
+            g_test_force_modal = false;
+            for (int n = 0; n < 16; ++n) assert(!run_pending_apply_on_idle());
+            assert(g_test_last_script.empty() && !g_state->applying_item);
+            std::cout << "PASS expired request never runs, even on dialog dismissal\n";
             death_hook(nullptr, reinterpret_cast<AEGP_DeathRefcon>(g_state));
             return 0;
         }
@@ -3115,12 +3099,11 @@ int wmain(int argc, wchar_t** argv) {
                 "\xe8\x84\x9a\xe6\x9c\xac\xe3\x80\x82";
             assert(is_modal_script_rejection(real_host_reply));
             // The other spelling, and the English host, must also be recognised.
-            assert(is_modal_script_rejection(
-                "After Effects \xe9\x94\x99\xe8\xaf\xaf: "
-                "\xe6\xa8\xa1\xe6\x80\x81\xe5\xaf\xb9\xe8\xaf\x9d\xe6\xa1\x86"));
+            assert(is_modal_script_rejection("当模态对话框等待时，无法执行脚本。"));
+            assert(!is_modal_script_rejection("模式对话框"));
             assert(is_modal_script_rejection("cannot run a script while a modal dialog is waiting"));
-            // An ordinary failure must not be mistaken for a modal refusal: retrying it
-            // would hide the real error for 20 seconds.
+            // A mention of a modal dialog does not establish non-execution.
+            assert(!is_modal_script_rejection("Could not load modal dialog preset"));
             assert(!is_modal_script_rejection("\xe8\xaf\xb7\xe5\x85\x88\xe6\x89\x93\xe5\xbc\x80 AE \xe9\xa1\xb9\xe7\x9b\xae"));
             assert(!is_modal_script_rejection(""));
             std::cout << "PASS the real zh-CN modal refusal text is detected and normal errors are not\n";
@@ -3390,7 +3373,6 @@ int wmain(int argc, wchar_t** argv) {
             assert(SendMessageW(g_state->results, LB_GETCOUNT, 0, 0) > 0);
             SendMessageW(g_state->results, LB_SETCURSEL, 0, 0);
             g_test_script_reply = xfx::ScriptReply{true, false, 1, ""};
-            g_test_native_apply_decline = true;
             g_pending_applies.clear();
             assert(execute_selected());
             drain_idle_applies();
@@ -3398,7 +3380,6 @@ int wmain(int argc, wchar_t** argv) {
             assert(g_state->window && IsWindowVisible(g_state->window));
             assert(!g_state->applying_item);
             g_test_script_reply.reset();
-            g_test_native_apply_decline = false;
             std::cout << "PASS a successful apply keeps the palette open\n";
             death_hook(nullptr, reinterpret_cast<AEGP_DeathRefcon>(g_state));
             return 0;

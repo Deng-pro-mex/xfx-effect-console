@@ -54,9 +54,15 @@ int main() {
     }
     style_export << "\n]\n";
     out << "];\nconst unknownStyleScript = " << quote_js(xfx::script_apply_layer_style("unknown;injected=true")) << ";\n";
-    const xfx::StyleTarget target{42, {103, 101}};
+    const xfx::ApplyTarget target{42, {103, 101}};
     out << "const boundStyle = " << quote_js(xfx::script_apply_layer_style("frameFX/enabled", target, true)) << ";\n";
     out << "const lateStyle = " << quote_js(xfx::script_apply_layer_style("frameFX/enabled", target)) << ";\n";
+    out << "const boundEffect = " << quote_js(xfx::script_apply_effect("ADBE Gaussian Blur 2", target)) << ";\n";
+    out << "const boundPreset = " << quote_js(xfx::script_apply_preset(L"test.ffx", target)) << ";\n";
+    out << "const liveBound = {\n"
+        << "effect:" << quote_js(xfx::script_apply_effect("ADBE Gaussian Blur 2", target, {3,1})) << ",\n"
+        << "preset:" << quote_js(xfx::script_apply_preset(L"test.ffx", target, {3,1})) << ",\n"
+        << "style:" << quote_js(xfx::script_apply_layer_style("frameFX/enabled", target, true, {3,1})) << "};\n";
     out << "const scripts = {\n"
         << "effect: " << quote_js(xfx::script_apply_effect("ADBE Gaussian Blur 2")) << ",\n"
         << "effectEmpty: " << quote_js(xfx::script_apply_effect("")) << ",\n"
@@ -177,8 +183,10 @@ function host(options = {}) {
                     if (options.effectError === this.index) throw Error('cannot add\tbroken\nplugin');
                     if (options.nullEffect === this.index) return null;
                     this.effects.push(matchName);
+                    if (options.throwAfterAdd === this.index) throw Error('vendor crashed after write');
+                    if (options.nullAfterAdd === this.index) return null;
                     if (options.changeSelection) comp._layers.forEach(layer => layer.selected = false);
-                    return {matchName};
+                    return {matchName: options.wrongEffect === this.index ? 'different' : matchName};
                 },
             };
         },
@@ -187,15 +195,20 @@ function host(options = {}) {
             state.presetSelections.push(selectedLayers.map(layer => layer.index));
             if (options.presetError === this.index) throw Error('preset failed\tbad\nfile');
             selectedLayers.forEach(layer => layer.presets.push(file.fsName));
+            if (options.throwAfterPreset === this.index) throw Error('preset changed then failed');
             if (options.changeSelection) comp._layers.forEach(layer => layer.selected = true);
         },
     }));
     comp.id = options.compId || 42;
+    if (options.noLayerId) comp._layers.forEach(l=>{delete l.id;});
+    if (options.mixedLayerId) comp.layer(3).id = 103;
+    if (options.swapLayer) comp.layer(1).id = 999;
+    if (options.reordered) {comp.layer(1).id = 103;comp.layer(3).id = 101;}
     if (options.foreignOwner) comp._layers[1].containingComp = new CompItem();
     if (options.redirectSelection) {
         let selected=true;
         Object.defineProperty(comp._layers[0],'selected',{get:()=>selected, set:value=>{
-            if (value && state.viewer) {comp._layers[1].selected=true;selected=false;} else selected=value;
+            if (value && (state.viewer || options.redirectPreset)) {comp._layers[1].selected=true;selected=false;} else selected=value;
         }});
     }
     if (options.loseViewerOnSelect) {
@@ -227,6 +240,7 @@ function host(options = {}) {
             }
         }},
         app: {
+            version: options.version || '25.4.0',
             project: options.noProject ? null : project,
             activeViewer: options.noActiveViewer ? null : {type: options.wrongViewer ? 2 : 1, setActive(){
                 if(options.restoreDrops) comp._layers.forEach(layer=>layer.selected=false);
@@ -393,6 +407,46 @@ test('a property from an unrelated comp is not a layer selection',()=>{
     errorStatus(r);balanced(r,0);assert.equal(r.state.styleCommands.length,0);
 });
 
+)TESTJS";
+    out << R"TESTJS(
+for(const [kind, script] of Object.entries(liveBound)) {
+    const base = {selection:[true,false,true], noLayerId:true, version:'18.4.6'};
+    test(kind+' can use complete live native positions on an older host even in reverse order',()=>{
+        const r=run(script,base); assert.equal(r.value,'OK\t2'); balanced(r);
+        assert.equal(r.state.effectArgs.length + r.state.presetSelections.length + r.state.styleCommands.length,2);
+    });
+    for (const change of [{version:'22.0'}, {version:'unknown'}, {selection:[true,true,false]},
+            {selection:[true,false,false]}, {selection:[false,false,false]}, {compId:43},
+            {mixedLayerId:true}, {noLayerId:false,swapLayer:true}, {foreignOwner:true,selection:[true,true,false]}]) {
+        test(kind+' never redirects an ambiguous legacy target '+JSON.stringify(change),()=>{
+            const r=run(script,{...base,...change});errorStatus(r);balanced(r,0);
+            assert.equal(r.state.effectArgs.length + r.state.presetSelections.length + r.state.styleCommands.length,0);
+        });
+    }
+    test(kind+' cannot fall back without a same-callback native proof',()=>{
+        const r=run(({effect:boundEffect,preset:boundPreset,style:boundStyle})[kind],base);
+        errorStatus(r);balanced(r,0);
+    });
+    test(kind+' prefers stable IDs over index hints when available',()=>{
+        const r=run(script,{...base,noLayerId:false,version:'25.4',reordered:true});
+        assert.equal(r.value,'OK\t2');balanced(r);
+    });
+}
+test('legacy style cannot recover an empty selection or use properties as position proof',()=>{
+    const r=run(liveBound.style,{selection:[false,false,false],properties:[1,3],version:'17.0',noLayerId:true});
+    errorStatus(r);balanced(r,0);assert.deepEqual(r.state.styleCommands,[]);
+});
+for(const options of [{styleCommandNoop:true},{styleCommandError:1}]) {
+    test('ambiguous menu result stops after one command and restores original selection '+JSON.stringify(options),()=>{
+        const r=run(styleScripts[0].script,options);errorStatus(r);balanced(r);
+        assert.equal(r.state.styleCommands.length,1);assert.deepEqual(r.comp._layers.map(l=>l.selected),[true,true]);
+    });
+}
+test('an impossible directory length does not enumerate or write',()=>{
+    const r=run(scripts.effect,{registeredEffects:{length:2147483647}});
+    errorStatus(r);balanced(r,0);assert.equal(r.state.effectArgs.length,0);
+});
+
 test('effect applies matchName once to both selected layers with one undo group', () => {
     const r = run(scripts.effect);
     assert.equal(r.value, 'OK\t2');
@@ -430,6 +484,28 @@ for (const registeredEffects of [undefined, null, {}, {length: 'bad'},
         errorStatus(r); assert.equal(r.state.effectArgs.length, 0); balanced(r, 0);
     });
 }
+const visibleRow = {matchName:'ADBE Gaussian Blur 2',displayName:'Gaussian Blur',category:'Blur'};
+test('a bad registry row cannot disable a healthy plugin, registry size is read once',()=>{
+    let reads = 0; const registry = {get length(){return ++reads === 1 ? 2 : 0;},
+        get 0(){throw Error('vendor metadata unreadable');}, 1:visibleRow};
+    const r=run(scripts.effect,{registeredEffects:registry});
+    assert.equal(r.value,'OK\t2'); assert.equal(reads,1); balanced(r);
+});
+test('an unreadable target never falls back to a matching label',()=>{
+    const registeredEffects = [{matchName:visibleRow.matchName,get displayName(){throw Error();}},
+        {...visibleRow,matchName:'Different ID'}];
+    const r=run(scripts.effect,{registeredEffects}); errorStatus(r); balanced(r,0); assert.deepEqual(r.state.effectArgs,[]);
+});
+test('identical visible metadata is a harmless duplicate',()=>{
+    const r=run(scripts.effect,{registeredEffects:[visibleRow,{...visibleRow}]});
+    assert.equal(r.value,'OK\t2');balanced(r);
+});
+for(const conflict of [{displayName:'Another Blur'},{category:'Third party'}]) {
+    test('conflicting visible copies cannot dispatch '+JSON.stringify(conflict),()=>{
+        const r=run(scripts.effect,{registeredEffects:[visibleRow,{...visibleRow,...conflict}]});
+        errorStatus(r); balanced(r,0); assert.deepEqual(r.state.effectArgs,[]);
+    });
+}
 test('same exact ID first hidden then visible follows native discovery selection', () => {
     const r = run(scripts.effect, {registeredEffects: [
         {matchName: 'ADBE Gaussian Blur 2', displayName: 'Old', category: '_Obsolete'},
@@ -457,19 +533,57 @@ test('effect reports partial count and sanitizes host error protocol delimiters'
     balanced(r);
 });
 
-test('effect continues after one layer fails', () => {
+test('effect stops after a host call with an uncertain result', () => {
     const r = run(scripts.effect, {selection: [true, true, true], effectError: 2});
-    assert.match(r.value, /^PARTIAL\t2\t/);
-    assert.deepEqual(r.comp._layers.map(layer => layer.effects.length), [1, 0, 1]);
+    assert.match(r.value, /^PARTIAL\t1\t/);
+    assert.equal(r.state.effectArgs.length,2);
+    assert.deepEqual(r.comp._layers.map(layer => layer.effects.length), [1, 0, 0]);
+});
+for (const options of [{throwAfterAdd:1},{nullAfterAdd:1}]) {
+    test('post-write plugin fault never dispatches another add '+JSON.stringify(options),()=>{
+        const r=run(scripts.effect,options);errorStatus(r);balanced(r);
+        assert.equal(r.state.effectArgs.length,1);assert.deepEqual(r.comp._layers.map(l=>l.effects.length),[1,0]);
+    });
+}
+test('an incompatible layer is skipped before the call and does not block other layers',()=>{
+    const r=run(scripts.effect,{incompatibleLayer:1}); balanced(r); assert.match(r.value,/^PARTIAL\t1\t/);
+    assert.deepEqual(r.comp._layers.map(l=>l.effects.length),[0,1]);
 });
 
 for (const options of [{incompatibleLayer: 1}, {noEffectGroup: 1}, {nullEffect: 1}]) {
     test('effect rejects an unsupported or null effect result ' + JSON.stringify(options), () => {
         const r = run(scripts.effect, {...options, selection: [true]});
         errorStatus(r);
-        balanced(r);
+        balanced(r, options.nullEffect ? 1 : 0);
     });
 }
+
+for (const [kind,script] of [['effect',boundEffect],['preset',boundPreset]]) {
+    test(kind+' checks composition and complete set of layer IDs before undo',()=>{
+        for(const args of [{selection:[true,false,true],compId:94},{selection:[true,true,false]},
+                {selection:[true,false,false]},{selection:[false,false,false]}]){
+            const r=run(script,args); errorStatus(r); balanced(r,0);
+            assert.deepEqual(r.state.effectArgs,[]);assert.deepEqual(r.state.presetSelections,[]);
+        }
+        const r=run(script,{selection:[true,false,true]}); assert.equal(r.value,'OK\t2');balanced(r);
+    });
+}
+test('locked layers do not open undo or reach the effect factory',()=>{
+    const r=run(scripts.effect,{selection:[true],lockedLayer:1}); errorStatus(r); balanced(r,0);
+    assert.equal(r.state.effectArgs.length,0);
+});
+test('mixed compatible and locked layers add exactly once',()=>{
+    const r=run(scripts.effect,{lockedLayer:1}); assert.match(r.value,/^PARTIAL\t1\t/); balanced(r);
+    assert.deepEqual(r.state.effectArgs,['ADBE Gaussian Blur 2']);
+});
+test('unexpected effect identity stops the batch rather than retrying',()=>{
+    const r=run(scripts.effect,{wrongEffect:1}); errorStatus(r); balanced(r);
+    assert.deepEqual(r.state.effectArgs,['ADBE Gaussian Blur 2']);
+});
+test('silent preset selection redirection cannot fan out to other layers',()=>{
+    const r=run(scripts.preset,{selection:[true,false],redirectSelection:true,redirectPreset:true});errorStatus(r);balanced(r);
+    assert.deepEqual(r.state.presetSelections,[]);
+});
 
 for (const options of [{noComp: true}, {noProject: true}, {selection: [false, false]}]) {
     test('effect validates active composition and selected layers ' + JSON.stringify(options), () => {
@@ -523,10 +637,16 @@ test('preset failure reports partial count and restores original selection', () 
     const r = run(scripts.preset, {
         selection: [true, true, true, false], presetError: 2, changeSelection: true,
     });
-    assert.match(r.value, /^PARTIAL\t2\t[^\t\r\n]+$/);
-    assert.deepEqual(r.comp._layers.map(layer => layer.presets.length), [1, 0, 1, 0]);
+    assert.match(r.value, /^PARTIAL\t1\t[^\t\r\n]+$/);
+    assert.deepEqual(r.comp._layers.map(layer => layer.presets.length), [1, 0, 0, 0]);
     assert.deepEqual(r.comp._layers.map(layer => layer.selected), [true, true, true, false]);
     balanced(r);
+});
+
+test('a preset that fails after writing never advances or replays',()=>{
+    const r=run(scripts.preset,{throwAfterPreset:1});errorStatus(r);balanced(r);
+    assert.deepEqual(r.state.presetSelections,[[1]]);
+    assert.deepEqual(r.comp._layers.map(l=>l.selected),[true,true]);
 });
 
 for (const options of [{fileExists: false}, {selection: [false, false]}, {noComp: true}]) {

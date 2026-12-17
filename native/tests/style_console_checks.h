@@ -272,7 +272,7 @@ static void check_style_console(const fs::path& out) {
         assert(false && "missing idle execution");
     };
     const auto status = [] { wchar_t s[256]{}; GetWindowTextW(g_state->status, s, 256); return std::wstring(s); };
-    g_test_style_target = {79, {102, 105}};
+    g_test_apply_target = {79, {102, 105}};
     g_test_script_reply = xfx::ScriptReply{true, false, 2, ""};
     SetWindowTextW(g_state->search, L"glow"); pump();
     for (auto& group : {g_state->slot_buttons, g_state->slot_row_buttons, g_state->layer_style_buttons})
@@ -293,17 +293,20 @@ static void check_style_console(const fs::path& out) {
     click(0); click(8);
     assert(g_pending_applies.size() == 2); run();
     assert(g_test_last_script.find("dropShadow/enabled") != std::string::npos);
-    g_test_style_target = {83, {181}}; run();
+    g_test_apply_target = {83, {181}}; run();
     assert(g_test_last_script.find("frameFX/enabled") != std::string::npos);
     assert(g_test_last_script.find("expectedComp = 83, expected = [181]") != std::string::npos);
     assert(g_pending_applies.empty());
-    g_test_script_reply = xfx::ScriptReply{false, false, 0, "", true};
+    g_test_apply_clock = 40000;
+    g_test_script_reply = decode_host_script("", "After Effects错误: 当模式对话框正在等待回应时，无法运行脚本。", false);
     click(1); run();
     assert(g_pending_applies.size() == 1 && !IsWindowVisible(window));
+    *g_test_apply_clock += kRetryDelayMs;
     g_test_script_reply = xfx::ScriptReply{false, false, 0, "请先在 AE 时间线选中图层，再点样式"};
     run();
     assert(g_test_last_script.find("recoverHandoff = false") != std::string::npos);
     assert(g_pending_applies.empty() && IsWindowVisible(window) && status().find(L"时间线") != std::wstring::npos);
+    g_test_apply_clock.reset();
     TOOLINFOW tool{TTTOOLINFOW_V1_SIZE};
     tool.hwnd = window; tool.uFlags = TTF_IDISHWND; tool.uId = reinterpret_cast<UINT_PTR>(g_state->status);
     assert(SendMessageW(g_state->tooltip, TTM_GETTOOLINFOW, 0, reinterpret_cast<LPARAM>(&tool)));
@@ -315,7 +318,7 @@ static void check_style_console(const fs::path& out) {
     assert(!IsWindowVisible(window));
     g_test_force_modal = true; assert(!run_pending_apply_on_idle()); g_test_force_modal = false; run();
     assert(g_test_last_script.find("recoverHandoff = false") != std::string::npos);
-    g_test_style_target = {}; click(3); run();
+    g_test_apply_target = {}; click(3); run();
     assert(g_test_last_script.find("expectedComp = 0, expected = []") != std::string::npos);
     begin_slot_replacement(0);
     assert(g_state->replacement_slot == 0 && !IsWindowVisible(g_state->layer_style_buttons[4]));

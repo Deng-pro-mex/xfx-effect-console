@@ -127,69 +127,131 @@ std::string wrap_script(const std::string& body) {
 }());)JS";
 }
 
+std::string target_arguments(const ApplyTarget& target) {
+    std::string ids;
+    for (const auto id : target.layer_ids) {
+        if (!ids.empty()) ids += ",";
+        ids += std::to_string(id);
+    }
+    return "var expectedComp = " + std::to_string(target.comp_id) + ", expected = [" + ids + "]";
+}
+
+std::string verify_layers(const std::vector<long>& live_indices) {
+    std::string positions;
+    for (const auto index : live_indices) {
+        if (!positions.empty()) positions += ",";
+        positions += std::to_string(index);
+    }
+    return "        var nativePositions = [" + positions + R"JS(];
+        if (expected.length) {
+            if (layers.length !== expected.length) throw new Error(changed);
+            // Only legacy hosts lacking Layer.id may use the positions read by
+            // the native ID check in this same callback. Never weaken a present ID.
+            var legacy = typeof layers[0].id === "undefined";
+            if (legacy) {
+                var major = parseInt(app.version, 10);
+                if (!(major > 0 && major < 22) || nativePositions.length !== expected.length ||
+                    comp.selectedLayers.length !== expected.length) throw new Error(changed);
+            }
+            var keys = legacy ? nativePositions : expected, required = {}, t;
+            for (t = 0; t < keys.length; ++t) {
+                if (required[keys[t]] === true) throw new Error(changed);
+                required[keys[t]] = true;
+            }
+            for (t = 0; t < layers.length; ++t) {
+                var chosen = layers[t], key = legacy ? chosen.index : chosen.id;
+                if (typeof key !== "number" || required[key] !== true || chosen.containingComp !== comp)
+                    throw new Error(changed);
+                if (legacy && (typeof chosen.id !== "undefined" || !chosen.selected || comp.layer(key) !== chosen))
+                    throw new Error(changed);
+                required[key] = false;
+            }
+        })JS";
+}
+
+// Verify the complete set, independent of selection order. Never redirect a
+// pending edit to a newly active comp, or synthesize a selection for effects.
+std::string checked_selection(const ApplyTarget& target, const std::vector<long>& live_indices) {
+    return "        " + target_arguments(target) + R"JS(;
+        var comp = activeComp();
+        var layers = selectedLayers(comp);
+        var changed = "合成或选层已变化，请重新选择图层后再试";
+        if (expectedComp && comp.id !== expectedComp) throw new Error(changed);
+        )JS" + verify_layers(live_indices);
+}
+
 }  // namespace
 
-std::string script_apply_effect(const std::string& match_name) {
+std::string script_apply_effect(const std::string& match_name, const ApplyTarget& target, const std::vector<long>& live_indices) {
     return wrap_script("        var matchName = " + js_string(std::string_view(match_name)) + R"JS(;
         if (!matchName) { throw new Error("效果标识不能为空"); }
         // Revalidate cached/shortcut IDs against this host before opening undo
         // or changing layers. Never substitute a similarly named effect.
-        var registered = app.effects;
-        if (!registered || typeof registered.length !== "number" || registered.length < 0 ||
-            registered.length !== Math.floor(registered.length)) {
+        var registered = app.effects, total = registered && registered.length;
+        if (!registered || typeof total !== "number" || !isFinite(total) || total < 0 ||
+            total > 100000 || total !== Math.floor(total)) {
             throw new Error("无法读取有效的已注册效果清单，请刷新索引: " + matchName);
         }
-        var matched = false, discoverable = false;
+        var matched = false, visibleName = "", visibleCategory = "";
         function trimMetadata(value) {
             return String(value == null ? "" : value).replace(/^[ \t\r\n]+|[ \t\r\n]+$/g, "");
         }
-        for (var n = 0; n < registered.length; ++n) {
-            var entry = registered[n];
-            if (!entry || entry.matchName !== matchName) continue;
-            matched = true;
-            var category = trimMetadata(entry.category);
-            if (trimMetadata(entry.displayName) && category && category !== "_Obsolete") {
-                discoverable = true; break;
-            }
+        for (var n = 0; n < total; ++n) {
+            var label, category;
+            try {
+                var entry = registered[n];
+                if (!entry || entry.matchName !== matchName) continue;
+                matched = true;
+                category = trimMetadata(entry.category);
+                label = trimMetadata(entry.displayName);
+            } catch (unreadable) { continue; }
+            if (!label || !category || category === "_Obsolete") continue;
+            if (visibleName && (visibleName !== label || visibleCategory !== category))
+                throw new Error("多个可见效果共用同一标识，无法安全选择，请检查重复安装: " + matchName);
+            visibleName = label; visibleCategory = category;
         }
         if (!matched) { throw new Error("效果已不可用，请刷新索引: " + matchName); }
-        if (!discoverable) {
+        if (!visibleName) {
             throw new Error("该条目是隐藏旧版、内部注册项或元数据缺失，不作为可添加效果公开: " + matchName);
         }
-        var comp = activeComp();
-        var layers = selectedLayers(comp);
-        beginUndo("XFXConsole 应用效果");
+        )JS" + checked_selection(target, live_indices) + R"JS(
+        var undoLabel = "XFXConsole 应用效果";
         for (var i = 0; i < layers.length; i++) {
-            var layer = layers[i];
+            var layer = layers[i], adding = false;
             try {
+                if (app.project.activeItem !== comp || layer.containingComp !== comp) throw new Error(changed);
+                if (layer.locked) throw new Error("图层已锁定，请解锁后重试");
                 var effects = layer.property("ADBE Effect Parade");
                 if (!effects) { throw new Error("当前图层没有可添加效果的属性组: " + matchName); }
                 if (!effects.canAddProperty(matchName)) {
                     throw new Error("AE 拒绝向当前图层添加此效果，请检查图层类型或插件状态: " + matchName);
                 }
-                if (!effects.addProperty(matchName)) {
-                    throw new Error("AE 未能创建效果");
+                if (!undoOpen) beginUndo(undoLabel);
+                adding = true;
+                var added = effects.addProperty(matchName);
+                if (!added) throw new Error("AE 未能创建效果");
+                if (added.matchName !== matchName) {
+                    problem("AE 返回了不同的效果，请检查图层并撤销，本次已停止");
+                    break;
                 }
                 completed++;
             } catch (layerError) {
+                if (adding) {
+                    problem(layerError, "添加结果未确认，已停止。请先检查图层再重试：");
+                    break;
+                }
                 problem(layerError, "图层 " + layer.name + ": ");
             }
         })JS");
 }
 
 std::string script_apply_layer_style(const std::string& match_name,
-                                    const StyleTarget& target, bool recover_handoff) {
+                                    const ApplyTarget& target, bool recover_handoff, const std::vector<long>& live_indices) {
     const auto* style = find_layer_style(match_name);
     if (!style) return wrap_script("        throw new Error(\"未知图层样式标识\");");
-    std::string ids;
-    for (const auto id : target.layer_ids) {
-        if (!ids.empty()) ids += ",";
-        ids += std::to_string(id);
-    }
     return wrap_script("        var styleId = " + js_string(std::string_view(style->match_name)) +
         "; var commandId = " + std::to_string(style->command_id) +
-        "; var expectedComp = " + std::to_string(target.comp_id) + ", expected = [" + ids +
-        "], recoverHandoff = " + (recover_handoff ? "true" : "false") + R"JS(;
+        "; " + target_arguments(target) + ", recoverHandoff = " + (recover_handoff ? "true" : "false") + R"JS(;
         var comp = activeComp();
         var changed = "合成或选层已变化，请在时间线重新选中目标图层后再点样式";
         if (expectedComp && comp.id !== expectedComp) throw new Error(changed);
@@ -235,12 +297,8 @@ std::string script_apply_layer_style(const std::string& match_name,
                     layers.push(original); selection.push(original);
                 }
             }
-            if (layers.length !== expected.length) throw new Error(changed);
-            for (n = 0; n < layers.length; ++n) {
-                if (!wanted[layers[n].id]) throw new Error(changed);
-                wanted[layers[n].id] = false;
-            }
         }
+        )JS" + verify_layers(live_indices) + R"JS(
         if (!layers.length) throw new Error("请先在 AE 时间线选中图层，再点样式");
         function clearSelection() {
             // Make a copy before mutation: some hosts return a live collection.
@@ -262,8 +320,9 @@ std::string script_apply_layer_style(const std::string& match_name,
         beginUndo("效果控制台 添加图层样式");
         try {
             for (var i = 0; i < layers.length; ++i) {
-                var layer = layers[i];
+                var layer = layers[i], changingStyle = false;
                 try {
+                    if (app.project.activeItem !== comp || layer.containingComp !== comp) throw new Error(changed);
                     if (!(layer instanceof AVLayer)) throw new Error("图层样式仅支持普通、文字或形状等 AV 图层");
                     if (layer.locked) throw new Error("图层已锁定，请解锁后重试");
                     var group = styleGroup(layer);
@@ -291,15 +350,20 @@ std::string script_apply_layer_style(const std::string& match_name,
                             (layer.id !== undefined && target[0].id !== layer.id))
                             throw new Error("无法单独选中该图层，未执行样式菜单");
                         requireCompViewer(); // changing the selection can also change focus
+                        changingStyle = true;
                         app.executeCommand(commandId);
                         // Menu actions can invalidate property references.
                         group = styleGroup(layer);
                     }
                     if (!group || !group.canSetEnabled) throw new Error("AE 未创建指定图层样式，请检查合成查看器或图层兼容性: " + styleId);
-                    if (!group.enabled) group.enabled = true;
+                    if (!group.enabled) { changingStyle = true; group.enabled = true; }
                     if (!group.enabled) throw new Error("图层样式未能启用: " + styleId);
                     completed++;
                 } catch (layerError) {
+                    if (changingStyle) {
+                        problem(layerError, "样式结果未确认，已停止。请先检查图层：");
+                        break;
+                    }
                     problem(layerError, "图层 " + layer.name + ": ");
                 }
             }
@@ -320,11 +384,10 @@ std::string script_apply_layer_style(const std::string& match_name,
         })JS");
 }
 
-std::string script_apply_preset(const std::wstring& path) {
+std::string script_apply_preset(const std::wstring& path, const ApplyTarget& target, const std::vector<long>& live_indices) {
     return wrap_script("        var path = " + js_string(path) + R"JS(;
         if (!path) { throw new Error("预设路径不能为空"); }
-        var comp = activeComp();
-        var layers = selectedLayers(comp);
+        )JS" + checked_selection(target, live_indices) + R"JS(
         var preset = new File(path);
         if (!preset.exists) { throw new Error("找不到动画预设文件"); }
         var clearSelection = function () {
@@ -333,12 +396,23 @@ std::string script_apply_preset(const std::wstring& path) {
         beginUndo("XFXConsole 应用动画预设");
         try {
             for (var i = 0; i < layers.length; i++) {
+                var applying = false;
                 try {
+                    if (app.project.activeItem !== comp || layers[i].containingComp !== comp) throw new Error(changed);
+                    if (layers[i].locked) throw new Error("图层已锁定，请解锁后重试");
                     clearSelection();
                     layers[i].selected = true;
+                    var isolated = comp.selectedLayers;
+                    if (isolated.length !== 1 || isolated[0] !== layers[i] || app.project.activeItem !== comp)
+                        throw new Error("无法单独选中该图层，未执行预设");
+                    applying = true;
                     layers[i].applyPreset(preset);
                     completed++;
                 } catch (layerError) {
+                    if (applying) {
+                        problem(layerError, "预设结果未确认，已停止。请先检查图层：");
+                        break;
+                    }
                     problem(layerError, "图层 " + layers[i].name + ": ");
                 }
             }

@@ -22,6 +22,7 @@
 #endif
 
 #include <algorithm>
+#include <cstring>
 #include <cmath>
 #include <cwctype>
 #include <array>
@@ -46,6 +47,8 @@
 #include "AE_GeneralPlug.h"
 #include "AE_Macros.h"
 #include "AEGP_SuiteHandler.h"
+#include "host_script.h"
+#include "host_selection.h"
 
 #include "../src/hotkey.h"
 #include "../src/ime_controller.h"
@@ -149,7 +152,7 @@ constexpr int kCaptureLocationLabelId = 1036;
 constexpr int kFullResolutionId = 1037;
 constexpr int kThumbnailCacheClearId = 1038;
 constexpr int kUpdateId = 1039;
-constexpr char kProductVersion[] = "1.5.85";
+constexpr char kProductVersion[] = "1.5.87";
 constexpr int kLayerStyleFirstId = 1100;
 constexpr int kLayerStyleRowHeight = 36;
 constexpr int kFooterHeight = 22;
@@ -176,7 +179,6 @@ enum class ResultAction { None, Pin, Favorite, Shortcut };
 AEGP_Command g_command = 0;
 AEGP_PluginID g_plugin_id = 0;
 SPBasicSuite* g_basic = nullptr;
-std::map<std::string,AEGP_InstalledEffectKey> g_installed_effect_keys;
 #ifdef XFX_CONSOLE_TEST
 fs::path g_test_settings_path;
 #ifdef XFX_CONSOLE_TEST
@@ -345,44 +347,43 @@ std::vector<wchar_t> wide_buffer(size_t capacity = kWidePathCapacity) {
     return std::vector<wchar_t>(capacity, L'\0');
 }
 
-std::filesystem::path settings_path() {
+fs::path known_folder(REFKNOWNFOLDERID id) {
+    PWSTR value = nullptr;
+    const auto status = SHGetKnownFolderPath(id, KF_FLAG_DONT_VERIFY, nullptr, &value);
+    std::unique_ptr<wchar_t, decltype(&CoTaskMemFree)> owner(value, CoTaskMemFree);
+    if (FAILED(status) || !value) return {};
+    const fs::path path(value);
+    return path.is_absolute() ? path : fs::path{};
+}
+
+fs::path profile_location(const fs::path& custom, const fs::path& documents, const fs::path& local) {
+    if (custom.is_absolute()) return custom / L"settings.ini";
+    const auto& base = documents.is_absolute() ? documents : local;
+    if (!base.is_absolute()) throw std::runtime_error("找不到个人配置目录");
+    return base / L"LoYoi" / L"XFXNative" / L"settings.ini";
+}
+
+fs::path settings_path() {
 #ifdef XFX_CONSOLE_TEST
     if (!g_test_settings_path.empty()) return g_test_settings_path;
 #endif
-    auto profile = wide_buffer();
-    const DWORD length = GetEnvironmentVariableW(L"XFX_NATIVE_DATA_DIR", profile.data(),
-        static_cast<DWORD>(profile.size()));
-    if (length && length < profile.size()) return fs::path(profile.data()) / L"settings.ini";
-    wchar_t documents[MAX_PATH] = {};
-    SHGetFolderPathW(nullptr, CSIDL_PERSONAL, nullptr, SHGFP_TYPE_CURRENT, documents);
-    return fs::path(documents) / L"LoYoi" / L"XFXNative" / L"settings.ini";
+    // A disconnected redirected folder must not turn a profile into a
+    // relative path or switch the write destination between open and close.
+    static const auto profile = [] {
+        auto buffer = wide_buffer();
+        const auto n = GetEnvironmentVariableW(L"XFX_NATIVE_DATA_DIR", buffer.data(), static_cast<DWORD>(buffer.size()));
+        const fs::path custom = n && n < buffer.size() ? buffer.data() : L"";
+        return profile_location(custom, known_folder(FOLDERID_Documents), known_folder(FOLDERID_LocalAppData));
+    }();
+    return profile;
 }
 
-std::wstring after_effects_root() {
-    // The running host is authoritative, including custom installs and multiple AE versions.
-    auto host_path = wide_buffer();
-    if (GetModuleFileNameW(nullptr, host_path.data(), static_cast<DWORD>(host_path.size()))) {
-        return fs::path(host_path.data()).parent_path().wstring();
-    }
-    HKEY key = nullptr;
-    wchar_t plugin_path[1024] = {};
-    DWORD size = sizeof(plugin_path);
-    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Adobe\\After Effects\\25.0", 0,
-                      KEY_READ | KEY_WOW64_64KEY, &key) == ERROR_SUCCESS) {
-        const LONG result = RegQueryValueExW(key, L"PluginInstallPath", nullptr, nullptr,
-                                              reinterpret_cast<LPBYTE>(plugin_path), &size);
-        RegCloseKey(key);
-        if (result == ERROR_SUCCESS) {
-            std::wstring path(plugin_path);
-            while (!path.empty() && (path.back() == L'\\' || path.back() == L'/')) path.pop_back();
-            const size_t marker = path.rfind(L"\\Plug-ins");
-            if (marker != std::wstring::npos) return path.substr(0, marker);
-        }
-    }
-
-    wchar_t program_files[MAX_PATH] = {};
-    SHGetFolderPathW(nullptr, CSIDL_PROGRAM_FILES, nullptr, SHGFP_TYPE_CURRENT, program_files);
-    return (fs::path(program_files) / L"Adobe" / L"Adobe After Effects 2025" / L"Support Files").wstring();
+fs::path after_effects_root() {
+    auto buffer = wide_buffer();
+    const auto n = GetModuleFileNameW(nullptr, buffer.data(), static_cast<DWORD>(buffer.size()));
+    if (!n || n >= buffer.size()) return {};
+    const fs::path module(buffer.data());
+    return module.is_absolute() ? module.parent_path() : fs::path{};
 }
 
 struct AliasEntry {
@@ -507,19 +508,23 @@ fs::path aliases_path() {
     auto filename = wide_buffer();
     if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
         reinterpret_cast<LPCWSTR>(&g_basic), &module) &&
-        GetModuleFileNameW(module, filename.data(), static_cast<DWORD>(filename.size()))) {
-        return fs::path(filename.data()).parent_path() / L"XFXNativeConsole.aliases.tsv";
+        GetModuleFileNameW(module, filename.data(), static_cast<DWORD>(filename.size())) && filename.back() == 0) {
+        const fs::path path(filename.data());
+        if (path.is_absolute()) return path.parent_path() / L"XFXNativeConsole.aliases.tsv";
     }
-    return fs::path(after_effects_root()) / L"Plug-ins" / L"XFXNativeConsole.aliases.tsv";
+    const auto host = after_effects_root();
+    return host.empty() ? fs::path{} : host / L"Plug-ins" / L"XFXNativeConsole.aliases.tsv";
 }
 
 AliasCatalog load_aliases() {
     AliasCatalog catalog;
     int priority = 0;
     const fs::path legacy = aliases_path();
-    const fs::path sources[] = {legacy.parent_path() / L"XFXNativeConsole.aliases.default.tsv", legacy,
-        settings_path().parent_path() / L"aliases.user.tsv"};
+    fs::path custom;
+    try { custom = settings_path().parent_path() / L"aliases.user.tsv"; } catch (...) {}
+    const fs::path sources[] = {legacy.parent_path() / L"XFXNativeConsole.aliases.default.tsv", legacy, custom};
     for (const auto& source : sources) {
+    if (!source.is_absolute()) continue;
     std::ifstream input(source, std::ios::binary);
     if (!input) continue;
     std::string line;
@@ -557,6 +562,10 @@ const AliasEntry* find_effect_alias(const AliasCatalog& aliases, const char* nam
     };
     const auto* alias = find(aliases.by_match_name, match_name);
     const auto* english = find(aliases.by_english_name, name);
+    // A name-only override is intentional. An ID belonging to a different
+    // installed plug-in must never rename the current same-label effect.
+    if (english && !english->match_name.empty() && english != alias &&
+        (!alias || canonical_alias_key(english->match_name) != canonical_alias_key(alias->match_name))) return alias;
     return english && (!alias || english->priority > alias->priority) ? english : alias;
 }
 
@@ -595,37 +604,38 @@ bool append_registered_effect(std::vector<xfx::CatalogItem>& items, const AliasC
     return true;
 }
 
+template<class Table> bool read_effects(const Table& api, const AliasCatalog& aliases,
+                                       std::vector<xfx::CatalogItem>& items) {
+    if (!api.AEGP_GetNumInstalledEffects || !api.AEGP_GetNextInstalledEffect || !api.AEGP_GetEffectName ||
+        !api.AEGP_GetEffectMatchName || !api.AEGP_GetEffectCategory) return false;
+    A_long count = 0;
+    if (api.AEGP_GetNumInstalledEffects(&count) || count < 0 || count > 100000) return false;
+    std::set<std::string> seen;
+    std::set<AEGP_InstalledEffectKey> visited;
+    AEGP_InstalledEffectKey key = AEGP_InstalledEffectKey_NONE;
+    for (A_long i = 0; i < count; ++i) {
+        AEGP_InstalledEffectKey next = AEGP_InstalledEffectKey_NONE;
+        if (api.AEGP_GetNextInstalledEffect(key, &next) || !next || !visited.insert(next).second) return false;
+        key = next;
+        char name[AEGP_MAX_EFFECT_NAME_SIZE + 1]{};
+        char match[AEGP_MAX_EFFECT_MATCH_NAME_SIZE + 1]{};
+        char category[AEGP_MAX_EFFECT_CATEGORY_NAME_SIZE + 1]{};
+        if (api.AEGP_GetEffectName(key, name) || api.AEGP_GetEffectMatchName(key, match) ||
+            api.AEGP_GetEffectCategory(key, category) ||
+            !std::memchr(name, 0, AEGP_MAX_EFFECT_NAME_SIZE) ||
+            !std::memchr(match, 0, AEGP_MAX_EFFECT_MATCH_NAME_SIZE) ||
+            !std::memchr(category, 0, AEGP_MAX_EFFECT_CATEGORY_NAME_SIZE)) continue;
+        append_registered_effect(items, aliases, seen, name, match, category, true);
+    }
+    return true;
+}
+
 void append_effects(std::vector<xfx::CatalogItem>& items) {
     if (!g_basic) return;
     try {
-        AEGP_SuiteHandler suites(g_basic);
-        A_long count = 0;
-        if (suites.EffectSuite2()->AEGP_GetNumInstalledEffects(&count)) return;
-
-        const AliasCatalog aliases = load_aliases();
-        std::set<std::string> seen;
-        AEGP_InstalledEffectKey key = AEGP_InstalledEffectKey_NONE;
-        std::map<std::string,AEGP_InstalledEffectKey> installed_keys;
-        for (A_long index = 0; index < count; ++index) {
-            if (suites.EffectSuite2()->AEGP_GetNextInstalledEffect(key, &key)) break;
-            // The SDK size constants describe the maximum text length. The
-            // suite writes a terminating NUL as well, so every destination
-            // needs one extra byte. Without it, names near the limit can be
-            // truncated or leave an unterminated string, which then feeds the
-            // encoding conversion and produces short garbage labels such as
-            // the previously observed "iy" for "投影".
-            char name[AEGP_MAX_EFFECT_NAME_SIZE + 1] = {};
-            char match_name[AEGP_MAX_EFFECT_MATCH_NAME_SIZE + 1] = {};
-            char category[AEGP_MAX_EFFECT_CATEGORY_NAME_SIZE + 1] = {};
-            if (suites.EffectSuite2()->AEGP_GetEffectName(key, name)) continue;
-            if (suites.EffectSuite2()->AEGP_GetEffectMatchName(key, match_name)) continue;
-            if(*match_name)installed_keys.emplace(match_name,key);
-            const bool category_known = suites.EffectSuite2()->AEGP_GetEffectCategory(key, category) == A_Err_NONE;
-            append_registered_effect(items, aliases, seen, name, match_name, category, category_known);
-        }
-        g_installed_effect_keys=std::move(installed_keys);
-    } catch (...) {
-    }
+        const auto aliases = load_aliases();
+        xfx::host::visit_effects(g_basic, [&](const auto& api) { return read_effects(api, aliases, items); });
+    } catch (...) { /* Keep usable entries and continue discovering presets. */ }
 }
 
 void append_presets_from(const fs::path& root, std::vector<xfx::CatalogItem>& items,
@@ -672,31 +682,28 @@ std::vector<xfx::CatalogItem> scan_catalog() {
         std::transform(normalized.begin(),normalized.end(),normalized.begin(),[](wchar_t c){return static_cast<wchar_t>(std::towlower(c));});
         if(scanned_roots.insert(normalized).second)append_presets_from(path,items,seen_presets);
     };
-    const fs::path root(after_effects_root());
-    wchar_t documents[MAX_PATH] = {};
-    SHGetFolderPathW(nullptr, CSIDL_PERSONAL, nullptr, SHGFP_TYPE_CURRENT, documents);
-    const fs::path documents_root(documents);
-    append_root_once(root / L"Presets");
-    append_root_once(root / L"Support Files" / L"Presets");
-
-    const fs::path adobe_documents = documents_root / L"Adobe";
-    if (fs::exists(adobe_documents)) {
-        for (const auto& version : fs::directory_iterator(
-                 adobe_documents, fs::directory_options::skip_permission_denied)) {
-            if (!version.is_directory() || version.path().filename().wstring().rfind(L"After Effects", 0) != 0) continue;
-            append_root_once(version.path() / L"User Presets");
-            append_root_once(version.path() / L"Presets");
-        }
+    const auto root = after_effects_root();
+    if (!root.empty()) {
+        append_root_once(root / L"Presets");
+        append_root_once(root / L"Support Files" / L"Presets");
     }
-
-    const fs::path adobe_program_files = fs::path(L"C:\\Program Files\\Adobe");
-    if (fs::exists(adobe_program_files)) {
-        for (const auto& version : fs::directory_iterator(
-                 adobe_program_files, fs::directory_options::skip_permission_denied)) {
-            if (!version.is_directory() || version.path().filename().wstring().rfind(L"Adobe After Effects", 0) != 0) continue;
-            append_root_once(version.path() / L"Support Files" / L"Presets");
+    const auto version_folders = [&](const fs::path& base, bool personal) {
+        if (!base.is_absolute()) return;
+        std::error_code ec;
+        fs::directory_iterator it(base / L"Adobe", fs::directory_options::skip_permission_denied, ec), end;
+        for (; !ec && it != end; it.increment(ec)) {
+            const auto& path = it->path();
+            if (!path.filename().wstring().starts_with(personal ? L"After Effects" : L"Adobe After Effects")) continue;
+            std::error_code type_error;
+            if (!it->is_directory(type_error)) continue;
+            if (personal) {
+                append_root_once(path / L"User Presets");
+                append_root_once(path / L"Presets");
+            } else append_root_once(path / L"Support Files" / L"Presets");
         }
-    }
+    };
+    version_folders(known_folder(FOLDERID_Documents), true);
+    version_folders(known_folder(FOLDERID_ProgramFiles), false);
     return items;
 }
 
@@ -774,6 +781,7 @@ struct PluginState {
     std::shared_ptr<const xfx::SearchEngine> engine, displayed_engine;
     xfx::ResultPages result_pages;
     xfx::Settings settings;
+    bool profile_read_only = false;
     std::optional<xfx::Settings> persisted_settings;
     fs::path persisted_settings_path;
     // Pointers below refer to displayed_home or the retained displayed_engine.
@@ -890,11 +898,20 @@ struct PluginState {
     ULONGLONG status_expires = 0;
 
     PluginState() : engine(std::make_shared<const xfx::SearchEngine>(std::vector<xfx::CatalogItem>{})) {}
+    // Theme brushes can exist even if registration fails or the window was
+    // never opened. WM_DESTROY clears any brushes it has already released.
+    ~PluginState() {
+        if (background_brush) DeleteObject(background_brush);
+        if (input_brush) DeleteObject(input_brush);
+        if (search_brush) DeleteObject(search_brush);
+    }
 };
 
 PluginState* g_state = nullptr;
 // 只在成功落盘后推进快照；失败重试不能被误当成无变化保存。
 bool persist_settings(const xfx::Settings& settings, bool ensure_file=false) {
+    if (g_state && g_state->profile_read_only)
+        throw std::runtime_error("个人配置暂时只读，原文件已保留。请检查文件后重新打开控制台");
     const auto path=settings_path();
     if(g_state && g_state->persisted_settings && g_state->persisted_settings_path==path &&
        *g_state->persisted_settings==settings && (!ensure_file || fs::is_regular_file(path)))return false;
@@ -913,6 +930,22 @@ void remember_loaded_settings() {
     if(fs::is_regular_file(path,error)) {
         g_state->persisted_settings=g_state->settings;g_state->persisted_settings_path=path;
     } else {g_state->persisted_settings.reset();g_state->persisted_settings_path.clear();}
+}
+// A broken or temporarily offline profile is not a reason to disable AE.
+// Keep the last good model, and never flush defaults over the unreadable file.
+bool reload_profile() noexcept {
+    try {
+        const auto path = settings_path();
+        auto next = xfx::SettingsStore::load(path);
+        const bool changed = next.custom_aliases != g_state->settings.custom_aliases;
+        g_state->settings = std::move(next);
+        remember_loaded_settings();
+        g_state->profile_read_only = false;
+        return changed;
+    } catch (...) {
+        g_state->profile_read_only = true;
+        return false;
+    }
 }
 const xfx::ThemeColors& colors() { return g_state ? g_state->palette : xfx::theme_colors(false); }
 int ui_px(int value){return MulDiv(value,g_state?g_state->ui_dpi:96,96);}
@@ -970,9 +1003,10 @@ void refresh_host_theme(bool force = false) {
     std::optional<COLORREF> background;
     if (g_basic) {
         try {
-            AEGP_SuiteHandler suites(g_basic);
+            xfx::host::SuiteLease lease(g_basic, kPFAppSuite);
+            const auto* app = lease.get<PFAppSuite6>(kPFAppSuiteVersion6);
             PF_App_Color color{};
-            if (!suites.AppSuite6()->PF_AppGetBgColor(&color)) {
+            if (app && app->PF_AppGetBgColor && !app->PF_AppGetBgColor(&color)) {
                 // PF_App_Color uses 16-bit channels, unlike COLORREF.
                 background = RGB((color.red + 128) / 257, (color.green + 128) / 257, (color.blue + 128) / 257);
             }
@@ -2900,11 +2934,7 @@ void refresh_catalog() {
 #ifdef XFX_CONSOLE_TEST
 std::optional<bool> g_test_force_modal;
 std::optional<bool> g_test_scripting_available = true;
-// Returns a canned outcome for the native AEGP apply path, or nullopt to run it for real.
-std::optional<xfx::ScriptReply> g_test_native_apply;
-// When set, try_native_apply_effect declines so the ExtendScript path runs. Some suites
-// assert the script reporting contract, which is unreachable once a job applies natively.
-bool g_test_native_apply_decline = false;
+std::optional<ULONGLONG> g_test_apply_clock;
 int g_test_message_box_count = 0;
 #endif
 
@@ -2916,28 +2946,21 @@ bool ae_modal_pending() {
 #ifdef XFX_CONSOLE_TEST
     if (g_test_force_modal) return *g_test_force_modal;
 #endif
-    // AE runs every modal dialog on its main UI thread and DISABLES its main window
-    // while that loop is active. That disabled state is the one signal the host itself
-    // maintains, so it is used as the authority here. AEGP_IsScriptingAvailable is not
-    // trustworthy for this: it reports "available" even while a modal loop is running
-    // (confirmed by apply-trace.log, which recorded success status with an error text).
-    // A popup menu, the window menu, or a window being moved/resized owns a modal message
-    // loop on this thread. AEGP refuses scripting there, and the refusal arrives only after
-    // the user dismisses the dialog, so the check must be made BEFORE the call.
+    // An idle callback can run while AE or a plug-in is still in a nested loop.
+    // Check the host UI thread independently of the scripting availability flag.
     GUITHREADINFO thread_info{sizeof(GUITHREADINFO)};
-    if (GetGUIThreadInfo(GetCurrentThreadId(), &thread_info) && host_in_interactive_loop(thread_info.flags)) {
+    if (!GetGUIThreadInfo(GetCurrentThreadId(), &thread_info) || host_in_interactive_loop(thread_info.flags)) {
         update_trace("modal-owner=interactive flags=" + std::to_string(thread_info.flags));
         return true;
     }
     struct Probe {
         DWORD pid;
         HWND console;
-        HWND main_window = nullptr;
         bool disabled_top_level = false;
         bool disabled_owner = false;
         bool dialog_open = false;
-    } probe{GetCurrentProcessId(), g_state ? g_state->window : nullptr, nullptr, false, false, false};
-    EnumWindows([](HWND window, LPARAM raw) -> BOOL {
+    } probe{GetCurrentProcessId(), g_state ? g_state->window : nullptr, false, false, false};
+    if (!EnumWindows([](HWND window, LPARAM raw) -> BOOL {
         auto* state = reinterpret_cast<Probe*>(raw);
         DWORD pid = 0;
         GetWindowThreadProcessId(window, &pid);
@@ -2946,19 +2969,20 @@ bool ae_modal_pending() {
         const LONG_PTR style = GetWindowLongPtrW(window, GWL_STYLE);
         if ((style & WS_CHILD) != 0) return TRUE;
         if (window == state->console) return TRUE;
-        // Any disabled visible top-level window of this process means a modal loop owns
-        // the thread; AE does exactly this to its main window.
-        if (!IsWindowEnabled(window)) state->disabled_top_level = true;
+        // Ignore passive tool windows (tooltips can be permanently disabled).
+        // An owned modal dialog still blocks through the disabled owner below.
+        if (!IsWindowEnabled(window) && !(GetWindowLongPtrW(window, GWL_EXSTYLE) & WS_EX_TOOLWINDOW))
+            state->disabled_top_level = true;
         const HWND owner = GetWindow(window, GW_OWNER);
         if (owner && owner != state->console && !IsWindowEnabled(owner) && IsWindowVisible(owner))
             state->disabled_owner = true;
-        // AE's own dialogs use the standard dialog class; any visible one of this process
-        // means a modal loop is running even if the main window still looks enabled.
+        // A floating modeless #32770 panel with an enabled owner is not by
+        // itself proof of a modal loop. Err on the safe side for unowned dialogs.
         wchar_t name[32]{};
-        if (GetClassNameW(window, name, 32) && lstrcmpW(name, L"#32770") == 0)
-            state->dialog_open = true;
+        if ((!owner || !IsWindowEnabled(owner)) && GetClassNameW(window, name, 32) &&
+            lstrcmpW(name, L"#32770") == 0) state->dialog_open = true;
         return TRUE;
-    }, reinterpret_cast<LPARAM>(&probe));
+    }, reinterpret_cast<LPARAM>(&probe))) return true;
     if (probe.dialog_open) update_trace("modal-owner=dialog");
     else if (probe.disabled_top_level) update_trace("modal-owner=disabled-top");
     else if (probe.disabled_owner) update_trace("modal-owner=disabled-owner");
@@ -2969,46 +2993,49 @@ bool ae_modal_pending() {
 // case-insensitively on both the English and Simplified Chinese host strings so the
 // check works on either UI language.
 bool is_modal_script_rejection(const std::string& message) {
-    if (message.empty()) return false;
+    if (message.empty() || message.find('\t') != std::string::npos) return false;
     std::string lower = message;
-    for (auto& ch : lower) ch = static_cast<char>(tolower(static_cast<unsigned char>(ch)));
-    // An ordinary file/permission error can also say “cannot run a script”.
-    // Only an explicit modal refusal is eligible for a retry.
-    for (const char* needle : {"modal dialog", "while a modal", "modal loop", "模式对话框", "模态对话框"}) {
-        if (lower.find(needle) != std::string::npos) return true;
+    for (auto& ch : lower) if (ch >= 'A' && ch <= 'Z') ch += 'a' - 'A';
+    // Only a complete host refusal qualifies. Never replay a vendor exception,
+    // a file path or a multi-line stack trace containing the same words.
+    std::string_view text(lower);
+    for (std::string_view prefix : {"after effects错误: ", "after effects 错误: ", "after effects error: "}) {
+        if (text.starts_with(prefix)) { text.remove_prefix(prefix.size()); break; }
     }
-    return false;
+    while (!text.empty() && (text.back() == '\r' || text.back() == '\n' || text.back() == '.')) text.remove_suffix(1);
+    return text == "当模式对话框正在等待回应时，无法运行脚本。" ||
+           text == "当模态对话框等待时，无法执行脚本。" ||
+           text == "cannot run a script while a modal dialog is waiting" ||
+           text == "cannot run a script while a modal dialog is waiting for response" ||
+           text == "cannot run a script while a modal dialog is waiting for a response";
 }
 
 xfx::ScriptReply decode_host_script(const std::string& result, const std::string& error, bool failed) {
     // Receiving our protocol means the script ran. Even ERROR or a host warning
     // mentioning a dialog must never replay a mutation (especially PARTIAL).
     const bool ran = result.starts_with("OK\t") || result.starts_with("PARTIAL\t") || result.starts_with("ERROR\t");
-    if (!ran && (is_modal_script_rejection(error) || is_modal_script_rejection(result)))
-        return {false, false, 0, "AE 对话框仍在等待响应，请关闭后重试", true};
+    if (!ran && ((result.empty() && is_modal_script_rejection(error)) ||
+                 (error.empty() && is_modal_script_rejection(result))))
+        return {false, false, 0, "请先关闭 AE 对话框后再试", true};
     auto reply = xfx::parse_script_reply(result);
-    if (failed) {
+    // Never count a truncated number or accept a malformed success.
+    if ((result.starts_with("OK\t") && (!reply.succeeded || !reply.count || result.find('\t', 3) != std::string::npos)) ||
+        (result.starts_with("PARTIAL\t") && (!reply.partial || !reply.count || reply.message.empty())))
+        return {false, false, 0, "AE 返回了不完整的结果，请先检查图层，避免重复应用"};
+    if (!ran || failed || !error.empty()) {
         reply.succeeded = false;
         if (reply.count) reply.partial = true;
         if (!error.empty()) reply.message = error;
-        if (reply.message.empty()) reply.message = "AE 脚本执行失败";
+        if (reply.message.empty()) reply.message = "未收到明确结果，请先检查图层，避免重复应用";
     }
     return reply;
 }
 
-xfx::ScriptReply run_ae_script_now(const std::string& script, bool show_feedback);
-xfx::ScriptReply run_ae_script(const std::string& script, bool show_feedback = true);
+xfx::ScriptReply run_ae_script_now(const std::string& script);
 void show_console(bool visible);
-std::optional<xfx::ScriptReply> try_native_apply_effect(const std::string& match_name);
 
-// Asks the host whether scripting may run right now. Cheap, side-effect free, and the
-// only reliable signal: AEGP_ExecuteScript fails (and AE shows its own error dialog)
-// exactly when this returns false.
-// Diagnostic log for the intermittent modal-script failure. Written next to the
-// settings file so a real session can be inspected afterwards instead of guessing.
-// One log file, always available, so a failure on a machine we cannot inspect still
-// produces something to read. Errors are always written; verbose detail only when the
-// user turns diagnostic logging on in the settings page.
+// Never put script source, host error text, layer names or preset paths into
+// apply diagnostics. Host messages are shown only in the local status bar.
 std::wstring trace_log_path() {
     try {
 #ifdef XFX_CONSOLE_TEST
@@ -3070,40 +3097,41 @@ void update_trace(const std::string& text,bool always) {
     } catch(...) {}
 }
 
-bool host_scripting_available() {
-#ifdef XFX_CONSOLE_TEST
-    if (g_test_scripting_available) return *g_test_scripting_available;
-#endif
-    if (!g_basic) return false;
-    try {
-        AEGP_SuiteHandler suites(g_basic);
-        A_Boolean available = FALSE;
-        const A_Err probe_error = suites.UtilitySuite6()->AEGP_IsScriptingAvailable(&available);
-        if (probe_error != A_Err_NONE) {
-            update_trace("probe-error err=" + std::to_string(static_cast<int>(probe_error)));
-            return true;
-        }
-        if (!available) update_trace("probe-unavailable");
-        return available != FALSE;
-    } catch (...) {
-        // Fail open: if the probe itself cannot run, let the normal path try.
-        return true;
-    }
+enum class ScriptState { Ready, Busy, Unsupported };
+ScriptState check_scripting(const xfx::host::Scripting& api) {
+    if (!api) return ScriptState::Unsupported;
+    A_Boolean available = FALSE;
+    const auto error = api.AEGP_IsScriptingAvailable(&available);
+    if (error) update_trace("probe-error err=" + std::to_string(static_cast<int>(error)));
+    return !error && available ? ScriptState::Ready : ScriptState::Busy;
 }
 
-// Host-affecting work is staged here and executed from the AEGP idle hook, never from
-// a window message handler. A window message can arrive while AE is inside its own
-// modal loop, and calling AEGP_ExecuteScript from there is exactly what produced the
-// intermittent "cannot run a script while a modal dialog is waiting" error.
+ScriptState host_scripting_state() {
+#ifdef XFX_CONSOLE_TEST
+    if (g_test_scripting_available) return *g_test_scripting_available ? ScriptState::Ready : ScriptState::Busy;
+#endif
+    try {
+        xfx::host::SuiteLease lease(g_basic, kAEGPUtilitySuite);
+        return check_scripting(xfx::host::scripting(lease));
+    } catch (...) { return ScriptState::Unsupported; }
+}
+
+// All edits share one queue, one host call and one undo group per action.
+// A host numeric effect key is not a cross-machine or cross-session identity.
+ULONGLONG apply_clock() {
+#ifdef XFX_CONSOLE_TEST
+    if (g_test_apply_clock) return *g_test_apply_clock;
+#endif
+    return GetTickCount64();
+}
+std::uint64_t g_next_apply_id = 0, g_palette_epoch = 0;
 struct PendingApply {
     std::string script;
     std::wstring item_key;      // remembered for the recents list; empty for none
     bool remember = false;
     bool close_console = true;  // hide the palette while AE renders, as before
-    // Effect match name when this job is a plain effect apply. Empty for presets, layer
-    // styles and every other script. Set means the AEGP layer suite can do the work
-    // without ExtendScript, which is the call that blocks for a minute.
-    std::string native_match_name;
+    std::string effect;             // UTF-8 matchName, never the display name
+    std::wstring preset;
     bool presentation_released=false;
     HWND presentation_window=nullptr;
     bool presentation_was_visible=false;
@@ -3113,11 +3141,16 @@ struct PendingApply {
     bool close_after_apply = true;
     std::uint64_t request_id = 0; // nonzero only for a ScriptUI toolbar request
     std::uint64_t query_revision = 0;
-    ULONGLONG deferred_since = 0; // deadline belongs to this action, never to the next one
-    ULONGLONG unavailable_since = 0; // only while scripting is unavailable outside a real dialog
+    std::uint64_t id = ++g_next_apply_id;
+    std::uint64_t epoch = g_palette_epoch;
+    ULONGLONG queued = apply_clock();
+    ULONGLONG retry_at = 0;
     const xfx::LayerStyle* style = nullptr; // immutable entry in layer_styles
-    xfx::StyleTarget style_target;
+    xfx::ApplyTarget target;
     ULONGLONG style_handoff = 0;
+    bool target_captured = false;
+    bool has_target() const { return target.comp_id && !target.layer_ids.empty(); }
+    const char* kind() const { return style ? "style" : !effect.empty() ? "effect" : !preset.empty() ? "preset" : "other"; }
 };
 bool g_apply_runner_active=false;
 unsigned long long g_apply_handoff_generation=0;
@@ -3135,39 +3168,28 @@ ULONGLONG g_first_idle_tick = 0;
 int g_apply_clear_streak = 0;
 constexpr int kRequiredClearStreak = 3;
 constexpr ULONGLONG kStartupSettleMs = 1200;
-// How long a modal-script refusal is treated as "wait and retry". After a restart AE
-// can hold its own dialog open for a few seconds while the project loads; the apply
-// must survive that quietly instead of showing an error the user never asked for.
-constexpr ULONGLONG kModalRetryBudgetMs = 20000;
+// Age is measured from submission, including time behind another operation.
+// Never dispatch stale mutations after a dialog, a stalled host or a retry.
+constexpr ULONGLONG kApplyLifetimeMs = 3000;
+constexpr ULONGLONG kRetryDelayMs = 220;
 
 // Reserve the in-flight slot until the host returns: a modal retry goes back to
 // the front. Never silently discard an action that the user already submitted.
 bool stage_apply(std::string script, std::wstring item_key, bool remember, bool close_console,
-                 std::string native_match_name = {}, bool close_after_apply = true, std::uint64_t request_id = 0) {
+                 std::string effect = {}, bool close_after_apply = true, std::uint64_t request_id = 0,
+                 std::wstring preset = {}) {
     if (g_pending_applies.size() + (g_apply_runner_active ? 1u : 0u) >= kApplyCapacity) {
         set_status(utf8_to_wide(kQueueBusy));
         return false;
     }
-    PendingApply job{std::move(script), std::move(item_key), remember, close_console, std::move(native_match_name)};
+    PendingApply job{std::move(script), std::move(item_key), remember, close_console,
+                     std::move(effect), std::move(preset)};
     job.close_after_apply = close_after_apply;
     job.request_id = request_id;
     if (g_state) job.query_revision = g_state->query_revision;
+    update_trace("apply-queued id=" + std::to_string(job.id) + " pid=" + std::to_string(GetCurrentProcessId()), true);
     g_pending_applies.push_back(std::move(job));
     return true;
-}
-
-// Public entry point for host work. Everything goes through the idle queue so no host
-// call can ever happen inside a window message (which is where AE's modal-script error
-// came from). The direct path is kept only for the idle runner itself.
-xfx::ScriptReply run_ae_script(const std::string& script, bool show_feedback) {
-    if (!host_scripting_available() || ae_modal_pending()) {
-        if (!stage_apply(script, L"", false, show_feedback)) return {false, false, 0, kQueueBusy};
-        xfx::ScriptReply deferred;
-        deferred.pending = true;
-        deferred.message = "AE 正在等待对话框关闭，操作已排队";
-        return deferred;
-    }
-    return run_ae_script_now(script, show_feedback);
 }
 
 static DWORD foreground_process_id() {
@@ -3179,111 +3201,75 @@ static DWORD foreground_process_id() {
     return owner;
 }
 
-// Read only inside the ready AE idle callback. Never keep native handles or
-// carry a previous click's target into a fresh invocation. The script remains
-// authoritative if this version of AE cannot expose a complete layer list.
+// Keep only IDs across the focus handoff. Distinguish a valid collection
+// with no explicit layers (e.g. property focus) from an SDK read failure.
 #ifdef XFX_CONSOLE_TEST
-xfx::StyleTarget g_test_style_target;
+xfx::ApplyTarget g_test_apply_target;
+bool g_test_read_selection_api = false;
 #endif
-xfx::StyleTarget capture_style_target() {
+std::optional<xfx::ApplyTarget> capture_apply_target(std::vector<long>* positions = nullptr) {
+    if (positions) positions->clear();
 #ifdef XFX_CONSOLE_TEST
-    return g_test_style_target;
-#else
-    if (!g_basic) return {};
-    try {
-        AEGP_SuiteHandler suites(g_basic);
-        AEGP_ItemH item = nullptr;
-        AEGP_ItemType type = AEGP_ItemType_NONE;
-        AEGP_CompH comp = nullptr;
-        A_long id = 0;
-        auto* items = suites.ItemSuite8();
-        if (items->AEGP_GetActiveItem(&item) || !item || items->AEGP_GetItemType(item, &type) ||
-            type != AEGP_ItemType_COMP || items->AEGP_GetItemID(item, &id) || !id ||
-            suites.CompSuite10()->AEGP_GetCompFromItem(item, &comp) || !comp) return {};
-        auto* collection = suites.CollectionSuite2();
-        AEGP_Collection2H selected = nullptr;
-        if (suites.CompSuite10()->AEGP_GetNewCollectionFromCompSelection(g_plugin_id, comp, &selected) ||
-            !selected) return {};
-        struct Dispose {
-            decltype(collection) api;
-            AEGP_Collection2H handle;
-            ~Dispose() { api->AEGP_DisposeCollection(handle); }
-        } dispose{collection, selected};
-        A_u_long count = 0;
-        if (collection->AEGP_GetCollectionNumItems(selected, &count)) return {};
-        xfx::StyleTarget target{id, {}};
-        for (A_u_long i = 0; i < count; ++i) {
-            AEGP_CollectionItemV2 entry{};
-            if (collection->AEGP_GetCollectionItemByIndex(selected, i, &entry)) return {};
-            if (entry.type != AEGP_CollectionItemType_LAYER) continue;
-            AEGP_LayerIDVal layer = 0;
-            if (suites.LayerSuite8()->AEGP_GetLayerID(entry.u.layer.layerH, &layer) || !layer) return {};
-            target.layer_ids.push_back(layer);
-        }
-        return target;
-    } catch (...) { return {}; }
+    if (!g_test_read_selection_api) return g_test_apply_target;
 #endif
+    try { return xfx::host::selection(g_basic, g_plugin_id, positions); }
+    catch (...) { return {}; }
 }
 
-// Executes one staged apply. Only called from the AEGP idle hook, which is the one
-// context where AE is guaranteed not to be inside a modal loop.
+// One transition per host idle. Never pump Windows messages or sleep inside AE.
 bool run_pending_apply_on_idle() {
-    if (g_pending_applies.empty()) return false;
-    // Do not tear down a new gesture while a previous click waits for AE.
+    if (g_apply_runner_active || g_pending_applies.empty()) return false;
+    auto& waiting = g_pending_applies.front();
+    if (waiting.epoch != g_palette_epoch && !waiting.request_id) {
+        update_trace("apply-cancel id=" + std::to_string(waiting.id) + " pid=" + std::to_string(GetCurrentProcessId()) + " reason=closed", true);
+        g_pending_applies.pop_front();
+        g_apply_clear_streak = 0; g_pending_apply_since = 0;
+        if (g_state) g_state->applying_item = false;
+        return true;
+    }
+    // Do not interrupt a newer gesture. Age is not reset while the user is busy.
     if (g_state && (g_state->modal_depth || g_state->search_composing || g_state->result_click_pending ||
                     g_state->result_drag_armed || g_state->replacement_slot >= 0)) {
-        g_pending_applies.front().unavailable_since = 0;
-        g_pending_applies.front().style_handoff = 0;
-        g_apply_clear_streak = 0;
+        waiting.style_handoff = 0; g_apply_clear_streak = 0;
         return false;
     }
-    // Hold host work briefly after startup: AE's scripting engine is not ready in the
-    // first moments, and reaching it too early is what produced the modal error on the
-    // first apply of a session.
-    if (g_first_idle_tick && GetTickCount64() - g_first_idle_tick < kStartupSettleMs) return false;
-    // Both signals are required: the host probe alone reported "available" during a real
-    // modal loop (see apply-trace.log), and the window check alone can be fooled by our
-    // own hidden palette. Waiting for both to be clear is what actually prevents AE from
-    // refusing the call.
-    // Require a few consecutive clear idles before acting: AE briefly reports a usable
-    // scripting state while a modal loop is still unwinding, and acting on that single
-    // sample is what produced the intermittent refusal.
-    auto& waiting = g_pending_applies.front();
+    const auto now = apply_clock();
+    const bool expired = now - waiting.queued >= kApplyLifetimeMs;
+    if (!expired && ((g_first_idle_tick && GetTickCount64() - g_first_idle_tick < kStartupSettleMs) ||
+                     now < waiting.retry_at)) return false;
     const bool modal_block = ae_modal_pending();
-    const bool script_block = !modal_block && waiting.native_match_name.empty() && !host_scripting_available();
-    if (!script_block) waiting.unavailable_since = 0;
-    if (modal_block || script_block) {
-        waiting.style_handoff = 0; // dialog or service outage: require live selection
+    const auto state = expired || modal_block ? ScriptState::Busy : host_scripting_state();
+    const bool unsupported = state == ScriptState::Unsupported;
+    if (!expired && state == ScriptState::Busy) {
+        waiting.style_handoff = 0;
         g_apply_clear_streak = 0;
-        const auto now = GetTickCount64();
         if (!g_pending_apply_since) {
             g_pending_apply_since = now;
-            set_status(modal_block ? L"AE 正在等待对话框关闭，操作已排队" : L"正在等待 AE 脚本服务恢复…");
+            set_status(modal_block ? L"请先关闭 AE 对话框，正在等待…" : L"正在等待 AE 脚本服务恢复…");
         }
-        // A real modal loop has no deadline. Never force a script through it.
-        if (modal_block) return false;
-        if (!waiting.unavailable_since) waiting.unavailable_since = now;
-        if (now - waiting.unavailable_since < kModalRetryBudgetMs) return false;
-        // No dialog, but scripting stayed offline. Complete as a failure below
-        // without touching AE, hiding the palette, or replaying the action later.
-    } else if (++g_apply_clear_streak < kRequiredClearStreak) {
         return false;
     }
-    if (!script_block && !waiting.presentation_released && g_state && IsWindowVisible(g_state->window)) {
-        // Release presentation in this callback, then return to AE's own loop.
-        // No PeekMessage(all threads' windows)/Sleep/nested host message pump.
-        waiting.presentation_released=true;waiting.presentation_window=g_state->window;
-        if (waiting.style) {
-            waiting.style_target = capture_style_target();
-            waiting.style_handoff = GetTickCount64();
-        }
-        waiting.presentation_was_visible=true;g_state->applying_item=true;
+    if (!expired && !unsupported && ++g_apply_clear_streak < kRequiredClearStreak) return false;
+    bool selection_failed = false;
+    std::vector<long> live_indices; // never put positions in the queue
+    const bool will_hide = !waiting.presentation_released && g_state && IsWindowVisible(g_state->window);
+    if (!expired && !unsupported && !waiting.target_captured && (waiting.style || !waiting.effect.empty() || !waiting.preset.empty())) {
+        if (auto target = capture_apply_target(will_hide ? nullptr : &live_indices)) {
+            waiting.target = std::move(*target);
+            waiting.target_captured = true;
+        } else selection_failed = true;
+    }
+    if (!expired && !unsupported && !selection_failed && will_hide) {
+        // Release the palette, then collect fresh readiness samples from AE.
+        waiting.presentation_released = true; waiting.presentation_window = g_state->window;
+        if (waiting.style) waiting.style_handoff = apply_clock();
+        waiting.presentation_was_visible = true; g_state->applying_item = true;
         finish_result_drag(false);
-        if(g_state->tooltip)SendMessageW(g_state->tooltip,TTM_POP,0,0);
-        ShowWindow(waiting.presentation_window,SW_HIDE);
-        if(GetCapture()==waiting.presentation_window || IsChild(waiting.presentation_window,GetCapture()))ReleaseCapture();
-        g_apply_clear_streak=kRequiredClearStreak-1;++g_apply_handoff_generation;
-        return false; // no host apply attempt yet; callers must not mistake handoff for completion
+        if (g_state->tooltip) SendMessageW(g_state->tooltip, TTM_POP, 0, 0);
+        ShowWindow(waiting.presentation_window, SW_HIDE);
+        if (GetCapture() == waiting.presentation_window || IsChild(waiting.presentation_window, GetCapture())) ReleaseCapture();
+        g_apply_clear_streak = 0; ++g_apply_handoff_generation;
+        return false;
     }
     g_apply_clear_streak = 0;
     g_pending_apply_since = 0;
@@ -3306,11 +3292,22 @@ bool run_pending_apply_on_idle() {
         bool was_visible = false;
         bool close_console = true;
         bool applied = false;
+        bool blocked_by_dialog = false;
         // True while the work was re-queued (the host was mid-dialog). The palette must
         // stay hidden until the real outcome arrives, otherwise it flashes once per idle
         // tick for as long as the retry budget lasts.
         bool deferred = false;
-        ~Presentation() {
+        ~Presentation() noexcept {
+            try { restore(); } catch (...) {
+                // Allocation or IME failure while restoring the palette must
+                // not escape a destructor and terminate the AE process.
+                if (!g_state || deferred) return;
+                g_state->applying_item = false;
+                if (was_visible && window == g_state->window && IsWindow(window))
+                    ShowWindow(window, SW_SHOWNOACTIVATE);
+            }
+        }
+        void restore() {
             if (!g_state) return;
             if (deferred && IsWindow(window)) { g_state->applying_item = true; return; }
             g_state->applying_item = false;
@@ -3324,6 +3321,7 @@ bool run_pending_apply_on_idle() {
                 // Leave the palette hidden until an explicit summon in that case.
                 const auto owner = foreground_process_id();
                 // A null foreground occurs during Alt+Tab, not just when AE hides us.
+                if (blocked_by_dialog && owner == GetCurrentProcessId()) { ShowWindow(window, SW_SHOWNOACTIVATE); return; }
                 if (owner == GetCurrentProcessId()) show_console(true);
                 else if (g_state->settings.auto_close && !g_state->settings.fixed_window && g_pending_applies.empty())
                     PostMessageW(window, WM_APP + 3, 0, 0);
@@ -3337,43 +3335,76 @@ bool run_pending_apply_on_idle() {
     // Hide-while-working is job.close_console; whether to CLOSE afterwards is a separate
     // decision, so a successful apply can keep the palette on screen.
     presentation.close_console = job.close_console && job.close_after_apply;
-    if (g_state && !script_block) { g_state->ime.restore(); g_state->ime_session_active = false; }
-    // Prefer the AEGP layer suite for a plain effect apply: AEGP_ExecuteScript is the call
-    // that blocks the UI thread for over a minute before AE raises its modal-script dialog.
-    // Only a "could not even begin" result falls back to the script below.
-    std::optional<xfx::ScriptReply> native_reply;
-    if (!job.native_match_name.empty()) native_reply = try_native_apply_effect(job.native_match_name);
-    if (!native_reply && !job.native_match_name.empty()) {
-        // After declining once this is a script job, including on later retries.
-        job.native_match_name.clear();
-        if (!host_scripting_available()) {
-            job.unavailable_since = GetTickCount64();
-            g_pending_applies.push_front(std::move(job));
-            presentation.deferred = true;
-            return true;
+    presentation.blocked_by_dialog = modal_block;
+    if (g_state && !expired && !unsupported && !selection_failed) { g_state->ime.restore(); g_state->ime_session_active = false; }
+    // Re-read native IDs after any focus change, even on the first attempt.
+    // Do not recover a missing legacy selection by position; only the script
+    // can recover a very recent style handoff by immutable IDs.
+    bool stale = false;
+    if (!expired && !unsupported && !selection_failed && job.target_captured && job.target.comp_id &&
+        (job.presentation_released || job.retry_at)) {
+        const auto current = capture_apply_target(job.retry_at ? nullptr : &live_indices);
+        if (!current) selection_failed = true;
+        else if (!xfx::host::same_layers(job.target, *current)) {
+            const bool recover = job.style && job.style_handoff && !job.retry_at && job.has_target() &&
+                current->comp_id == job.target.comp_id && current->layer_ids.empty() && apply_clock() - job.style_handoff <= 250;
+            stale = !recover;
+            live_indices.clear();
         }
     }
-    if (job.style && !script_block) {
-        // A later retry must confirm a live target. Only the immediate hide ->
-        // idle transition may repair an empty selection from this request.
-        const bool recent = job.style_handoff && GetTickCount64() - job.style_handoff <= 250;
-        job.style_handoff = 0;
-        job.script = xfx::script_apply_layer_style(job.style->match_name, job.style_target, recent);
-    }
-    auto reply = script_block
-        ? xfx::ScriptReply{false, false, 0, "AE 脚本服务未恢复，本次未执行，请稍后重试"}
-        : (native_reply ? *native_reply : run_ae_script_now(job.script, false));
-    if (reply.pending) {
-        const auto now = GetTickCount64();
-        if (!job.deferred_since) job.deferred_since = now;
-        if (now - job.deferred_since >= kModalRetryBudgetMs) {
-            reply = {false, false, 0, "AE 对话框仍在等待响应，请关闭后重试"};
+    const auto trace = " id=" + std::to_string(job.id) + " kind=" + job.kind() +
+        " attempt=" + (job.retry_at ? "2" : "1") + " pid=" + std::to_string(GetCurrentProcessId()) +
+        (job.style ? " command=" + std::to_string(job.style->command_id) : !job.effect.empty() ?
+            std::string(" adbe=") + (job.effect.starts_with("ADBE ") ? "1" : "0") : "");
+    const auto started = apply_clock();
+    xfx::ScriptReply reply;
+    const char* reason = nullptr;
+    try {
+        if (expired || started - job.queued >= kApplyLifetimeMs) {
+            reason = "expired";
+            reply.message = "AE 忙碌过久，本次未执行，请确认选层后重试";
+        } else if (unsupported) {
+            reason = "unsupported";
+            reply.message = "此 AE 缺少可用的脚本接口，未修改图层";
+        } else if (selection_failed) {
+            reason = "selection-error";
+            reply.message = "无法确认当前合成和选层，本次未执行。请在时间线选中图层后重试";
+        } else if (stale) {
+            reason = "changed";
+            reply.message = "合成或选层已变化，本次未执行，请重新选择图层";
+        } else {
+            if (job.style) {
+                const bool recent = job.style_handoff && started - job.style_handoff <= 250 && !job.retry_at;
+                job.script = xfx::script_apply_layer_style(job.style->match_name, job.target, recent, live_indices);
+            } else if (!job.effect.empty()) job.script = xfx::script_apply_effect(job.effect, job.target, live_indices);
+            else if (!job.preset.empty()) job.script = xfx::script_apply_preset(job.preset, job.target, live_indices);
+            job.style_handoff = 0;
+            update_trace("apply-begin" + trace + " age=" + std::to_string(started - job.queued) +
+                         " targets=" + std::to_string(job.target.layer_ids.size()), true);
+            reply = run_ae_script_now(job.script);
         }
+    } catch (...) {
+        reply = {false, false, 0, "AE 调用中断，请先检查图层，避免重复应用"};
     }
-    if (reply.pending) {
+    const auto finished = apply_clock();
+    const bool retry = reply.pending && !reply.succeeded && !reply.partial && !reply.count && !job.retry_at &&
+                       job.has_target() && finished - job.queued + kRetryDelayMs < kApplyLifetimeMs;
+    if (!reason) reason = retry ? "retry" : reply.pending ? "blocked" : reply.partial ? "partial" :
+                          reply.succeeded ? "ok" : "error";
+    update_trace("apply-end" + trace + " result=" + reason + " count=" + std::to_string(reply.count) +
+                 " ms=" + std::to_string(finished - started), true);
+    if (retry) {
+        // Generated script may contain legacy positions. Rebuild it from
+        // immutable IDs at the next attempt; never replay the previous text.
+        job.script.clear();
+        job.retry_at = finished + kRetryDelayMs;
         g_pending_applies.push_front(std::move(job));
         presentation.deferred = true;
         return true;
+    }
+    if (reply.pending) {
+        presentation.blocked_by_dialog = true;
+        reply = {false, false, 0, "AE 暂未接受操作，请关闭对话框，确认选层后重试"};
     }
     presentation.applied = reply.succeeded && !reply.partial;
     if (job.request_id) {
@@ -3406,211 +3437,32 @@ bool run_pending_apply_on_idle() {
     return true;
 }
 
-// Applies an effect to every selected layer through the AEGP layer suite instead of
-// ExtendScript. This exists because AEGP_ExecuteScript is what parks the UI thread for
-// over a minute and then raises "当模式对话框正在等待回应时，无法运行脚本": a measured
-// session blocked 83 s inside that one call. Adding one effect needs none of ExtendScript,
-// so the native path is used whenever it can start and scripting is only the fallback.
-// Returns std::nullopt when it could not even begin (no project, no selection, or a suite
-// that is not available), which is the only case where the caller may fall back.
-std::optional<xfx::ScriptReply> try_native_apply_effect(const std::string& match_name) {
+// Only the idle runner may cross the AE scripting boundary. A refused
+// probe is never permission to dispatch, even after a long wait.
+xfx::ScriptReply run_ae_script_now(const std::string& script) {
+    if (!g_apply_runner_active) return {false, false, 0, "请从控制台重新执行"};
+    if (ae_modal_pending()) return {false, false, 0, "AE 尚未就绪", true};
 #ifdef XFX_CONSOLE_TEST
-    if (g_test_native_apply_decline) return std::nullopt;
-    if (g_test_native_apply) return *g_test_native_apply;
-#endif
-    if (!g_basic || match_name.empty()) return std::nullopt;
-    bool attempted = false;
-    unsigned int applied = 0;
-    try {
-        AEGP_SuiteHandler suites(g_basic);
-        AEGP_ItemH active_item = nullptr;
-        if (suites.ItemSuite8()->AEGP_GetActiveItem(&active_item) || !active_item) return std::nullopt;
-        AEGP_ItemType item_type = AEGP_ItemType_NONE;
-        if (suites.ItemSuite8()->AEGP_GetItemType(active_item, &item_type) || item_type != AEGP_ItemType_COMP)
-            return std::nullopt;
-        AEGP_CompH comp = nullptr;
-        if (suites.CompSuite10()->AEGP_GetCompFromItem(active_item, &comp) || !comp) return std::nullopt;
-        // Selected layers, in the order the user has them selected.
-        AEGP_Collection2H selection = nullptr;
-        if (suites.CompSuite10()->AEGP_GetNewCollectionFromCompSelection(g_plugin_id, comp, &selection) ||
-            !selection) return std::nullopt;
-        struct CollectionGuard {
-            AEGP_SuiteHandler* suites;
-            AEGP_Collection2H collection;
-            ~CollectionGuard() { if (collection) suites->CollectionSuite2()->AEGP_DisposeCollection(collection); }
-        } collection_guard{&suites, selection};
-        A_u_long selected = 0;
-        if (suites.CollectionSuite2()->AEGP_GetCollectionNumItems(selection, &selected)) return std::nullopt;
-        if (selected == 0) {
-            xfx::ScriptReply reply;
-            reply.message = "请先选择一个或多个图层";
-            return reply;
-        }
-        // Resolve the match name to the host's own installed-effect key once. Match names
-        // are stable ASCII identifiers, so comparing them is exact and never substitutes a
-        // similarly named effect.
-        AEGP_InstalledEffectKey effect_key=AEGP_InstalledEffectKey_NONE;
-        const auto cached=g_installed_effect_keys.find(match_name);
-        if(cached!=g_installed_effect_keys.end()) {
-            // One identity check prevents a stale numeric host key applying the wrong effect.
-            char verified[AEGP_MAX_EFFECT_MATCH_NAME_SIZE+1]{};
-            if(!suites.EffectSuite4()->AEGP_GetEffectMatchName(cached->second,verified) && match_name==verified)
-                effect_key=cached->second;
-            else g_installed_effect_keys.erase(cached);
-        }
-        if(effect_key==AEGP_InstalledEffectKey_NONE) {
-            A_long installed=0;
-            if(suites.EffectSuite4()->AEGP_GetNumInstalledEffects(&installed))return std::nullopt;
-            AEGP_InstalledEffectKey cursor=AEGP_InstalledEffectKey_NONE;
-            for(A_long index=0;index<installed;++index) {
-                if(suites.EffectSuite4()->AEGP_GetNextInstalledEffect(cursor,&cursor))break;
-                char candidate[AEGP_MAX_EFFECT_MATCH_NAME_SIZE+1]{};
-                if(suites.EffectSuite4()->AEGP_GetEffectMatchName(cursor,candidate))continue;
-                if(*candidate)g_installed_effect_keys.emplace(candidate,cursor);
-                if(match_name==candidate && effect_key==AEGP_InstalledEffectKey_NONE)effect_key=cursor;
-            }
-        }
-        if (effect_key == AEGP_InstalledEffectKey_NONE) {
-            // The item is stale: refreshing the index is the documented recovery, and it is
-            // not something this call can do without changing what the user sees.
-            xfx::ScriptReply reply;
-            reply.message = "效果已不可用，请刷新索引: " + match_name;
-            return reply;
-        }
-        unsigned int failed = 0;
-        // Do not begin a multi-layer edit if AE cannot group it into one undo.
-        auto* utility = suites.UtilitySuite6();
-        if (utility->AEGP_StartUndoGroup("XFXConsole 应用效果") != A_Err_NONE)
-            return xfx::ScriptReply{false, false, 0, "无法创建撤销记录，未应用效果"};
-        struct UndoGuard {
-            decltype(utility) suite;
-            ~UndoGuard() { suite->AEGP_EndUndoGroup(); }
-        } undo{utility};
-        for (A_u_long index = 0; index < selected; ++index) {
-            AEGP_CollectionItemV2 entry{};
-            if (suites.CollectionSuite2()->AEGP_GetCollectionItemByIndex(selection, index, &entry)) { ++failed; continue; }
-            if (entry.type != AEGP_CollectionItemType_LAYER) continue;
-            AEGP_EffectRefH applied_ref = nullptr;
-            attempted = true;
-            const auto error = suites.EffectSuite4()->AEGP_ApplyEffect(
-                g_plugin_id, entry.u.layer.layerH, effect_key, &applied_ref);
-            if (error == A_Err_NONE && applied_ref) ++applied;
-            else ++failed;
-            if (applied_ref) suites.EffectSuite4()->AEGP_DisposeEffect(applied_ref);
-        }
-        update_trace("native-apply match=" + match_name + " layers=" + std::to_string(applied) +
-            " failed=" + std::to_string(failed));
-        xfx::ScriptReply reply{applied > 0, applied > 0 && failed > 0, applied, ""};
-        if (!applied) reply.message = attempted ? "AE 未能把效果添加到所选图层" : "请先选择一个或多个图层";
-        else if (failed) reply.message = "部分图层未能应用效果";
-        return reply;
-    } catch (...) {
-        // Once ApplyEffect has been called its side effects cannot be ruled out.
-        if (attempted) return xfx::ScriptReply{false, applied > 0, applied, "AE 应用中断，请检查已选图层"};
-        update_trace("native-apply-unavailable");
-        return std::nullopt;
-    }
-}
-
-xfx::ScriptReply run_ae_script_now(const std::string& script, bool show_feedback = true) {
-    ModalGuard modal;
-    std::unique_ptr<BusyFeedback> feedback;
-    if (show_feedback) feedback = std::make_unique<BusyFeedback>(L"正在处理 AE 操作…");
-    xfx::ScriptReply reply;
-#ifdef XFX_CONSOLE_TEST
+    if (g_test_scripting_available && !*g_test_scripting_available) return {false, false, 0, "AE 尚未就绪", true};
     g_test_last_script = script;
     if (g_test_before_script) g_test_before_script();
     if (g_test_script_reply) return *g_test_script_reply;
 #endif
-    if (!g_basic) { reply.message = "AE host unavailable"; return reply; }
-    AEGP_MemHandle result_handle = nullptr, error_handle = nullptr;
-    try {
-        AEGP_SuiteHandler suites(g_basic);
-
-        const auto read_handle = [&](AEGP_MemHandle handle) {
-            std::string text;
-            if (!handle) return text;
-            void* data = nullptr;
-            AEGP_MemSize size = 0;
-            if (!suites.MemorySuite1()->AEGP_GetMemHandleSize(handle, &size) &&
-                !suites.MemorySuite1()->AEGP_LockMemHandle(handle, &data)) {
-                if (data && size) {
-                    const char* bytes = static_cast<const char*>(data);
-                    size_t length = 0;
-                    while (length < size && bytes[length]) ++length;
-                    text.assign(bytes, length);
-                }
-                suites.MemorySuite1()->AEGP_UnlockMemHandle(handle);
-            }
-            return text;
-        };
-        // Last-moment check: a popup can open between the idle pre-check and this line.
-        // A call made then blocks the UI thread for a minute and only then reports the
-        // refusal (measured 53 s in a real session), which is far worse than waiting.
-        if (ae_modal_pending()) {
-            if (!g_apply_runner_active && !stage_apply(script, L"", false, true)) return {false, false, 0, kQueueBusy};
-            xfx::ScriptReply deferred;
-            deferred.pending = true;
-            deferred.message = "AE 正在等待对话框关闭，操作已排队";
-            return deferred;
-        }
-        update_trace("execute-begin");
-        const ULONGLONG execute_started = GetTickCount64();
-        const A_Err error = suites.UtilitySuite6()->AEGP_ExecuteScript(
-            g_plugin_id, script.c_str(), FALSE, &result_handle, &error_handle);
-        const ULONGLONG execute_elapsed = GetTickCount64() - execute_started;
-        const std::string result = read_handle(result_handle);
-        const std::string script_error = read_handle(error_handle);
-        update_trace("execute-end err=" + std::to_string(static_cast<int>(error)) +
-            " ms=" + std::to_string(execute_elapsed) +
-            " msg=" + script_error.substr(0, 160));
-        if (result_handle) { suites.MemorySuite1()->AEGP_FreeMemHandle(result_handle); result_handle = nullptr; }
-        if (error_handle) { suites.MemorySuite1()->AEGP_FreeMemHandle(error_handle); error_handle = nullptr; }
-        reply = decode_host_script(result, script_error, error != A_Err_NONE);
-        if (reply.pending && !g_apply_runner_active) {
-            if (!stage_apply(script, L"", false, true)) return {false, false, 0, kQueueBusy};
-            reply.message = "AE 正在等待对话框关闭，操作已排队";
-        }
-    } catch (...) {
-        try {
-            AEGP_SuiteHandler suites(g_basic);
-            if (result_handle) suites.MemorySuite1()->AEGP_FreeMemHandle(result_handle);
-            if (error_handle) suites.MemorySuite1()->AEGP_FreeMemHandle(error_handle);
-        } catch (...) {}
-        reply.message = "AE scripting unavailable";
-    }
-    return reply;
+    if (!g_basic) return {false, false, 0, "AE 不可用"};
+    // Probe and dispatch on one lease. No switch of ABI after an AE call.
+    xfx::host::SuiteLease utility(g_basic, kAEGPUtilitySuite), memory(g_basic, kAEGPMemorySuite);
+    const auto api = xfx::host::scripting(utility);
+    if (!api) return {false, false, 0, "当前 AE 缺少脚本接口，未执行"};
+    const auto* mem = memory.get<AEGP_MemorySuite1>(kAEGPMemorySuiteVersion1);
+    if (check_scripting(api) != ScriptState::Ready) return {false, false, 0, "AE 尚未就绪", true};
+    const auto output = xfx::host::execute(&api, mem, g_plugin_id, script.c_str());
+    if (!output.invoked) return {false, false, 0, "当前 AE 脚本接口不可用，本次未执行"};
+    if (!output.reliable) return {false, false, 0, "无法确认结果，请先检查图层，避免重复应用"};
+    return decode_host_script(output.result, output.error, output.code != A_Err_NONE);
 }
 
-void show_console(bool visible);
-
-struct ApplyPresentation {
-    HWND window = g_state->window;
-    bool was_visible = IsWindowVisible(window) != FALSE;
-    bool completed = false;
-    ApplyPresentation() {
-        g_state->applying_item = true;
-        if (was_visible) {
-            if (g_state->tooltip) SendMessageW(g_state->tooltip, TTM_POP, 0, 0);
-            if (GetCapture() == window || IsChild(window, GetCapture())) ReleaseCapture();
-            // Hide once before AE can pump messages or redraw its composition.
-            ShowWindow(window, SW_HIDE);
-        }
-        g_state->ime.restore();
-        g_state->ime_session_active = false;
-    }
-    ~ApplyPresentation() {
-        if (g_state) g_state->applying_item = false;
-        if (!completed && was_visible && IsWindow(window)) show_console(true);
-    }
-    void finish() {
-        completed = true;
-        if (IsWindow(window)) SendMessageW(window, WM_CLOSE, 0, 0);
-    }
-};
-
 void execute_layer_style(size_t index) {
-    if (!g_state || index >= xfx::layer_styles.size()) return;
+    if (!g_state || g_state->applying_item || g_state->modal_depth || index >= xfx::layer_styles.size()) return;
     if (g_state->replacement_slot >= 0) {
         set_status(L"正在绑定快捷槽，按 Esc 取消后再点样式");
         return;
@@ -3631,19 +3483,20 @@ xfx::ScriptReply execute_item(const xfx::CatalogItem& selected_item, std::uint64
         if (saved) finish_slot_replacement(true);
         xfx::ScriptReply reply;reply.succeeded=saved;reply.message=saved?"快捷槽已绑定":"快捷槽未改变";return reply;
     }
-    // Copy before executing: AE may pump messages while running ExtendScript.
-    const auto item = selected_item;
-    const auto override = g_state->settings.overrides.find(item_key(item));
-    const auto script = override != g_state->settings.overrides.end()
-        ? xfx::script_apply_preset(override->second) : (item.item_type == L"preset"
-        ? xfx::script_apply_preset(item.file_path) : xfx::script_apply_effect(item.match_name));
-    // Stage the apply for the next idle callback. Running AEGP_ExecuteScript straight
-    // from this window message is what intermittently hit AE's modal-script error.
-    // hide while AE works, stay open afterwards: one summon can then apply several
-    // effects in a row instead of closing after each one.
-    const auto native_name = item.item_type == L"effect" && override == g_state->settings.overrides.end()
-        ? item.match_name : std::string{};
-    if (!stage_apply(script, item_key(item), true, true, native_name, false, request_id))
+    // Copy the identifier at submission, not a catalog entry or SDK key.
+    // Convert a host ACP identifier before handing UTF-8 to ExtendScript.
+    const auto key = item_key(selected_item);
+    const auto override = g_state->settings.overrides.find(key);
+    const bool is_preset = override != g_state->settings.overrides.end() || selected_item.item_type == L"preset";
+    std::string effect;
+    std::wstring preset;
+    if (is_preset) preset = override != g_state->settings.overrides.end() ? override->second : selected_item.file_path;
+    else effect = wide_to_utf8(runtime_text_to_wide(selected_item.match_name.c_str()));
+    if (effect.empty() && preset.empty()) {
+        set_status(L"效果或预设标识无效，请刷新索引");
+        return {false, false, 0, "效果或预设标识无效，请刷新索引"};
+    }
+    if (!stage_apply({}, key, true, true, std::move(effect), false, request_id, std::move(preset)))
         return {false, false, 0, kQueueBusy};
     set_status(L"正在等待 AE 应用…");
     return {false, false, 0, "已排队应用", true};
@@ -4322,15 +4175,13 @@ LRESULT CALLBACK gallery_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpa
         if (LOWORD(wparam) == kCaptureFolderId) ShellExecuteW(hwnd, L"open", capture_directory().c_str(), nullptr, nullptr, SW_SHOW);
         if (LOWORD(wparam) == kImportCaptureId) {
             const auto files = selected_captures();
-            size_t imported = 0;
-            std::wstring error;
+            size_t queued = 0;
             for (const auto& file : files) {
-                const auto reply = run_ae_script(xfx::script_import_image(file.wstring()));
-                if (reply.succeeded) ++imported;
-                else { error = utf8_to_wide(reply.message.c_str()); break; }
+                if (!stage_apply(xfx::script_import_image(file.wstring()), L"", false, false)) break;
+                ++queued;
             }
-            gallery_status(L"已导入 " + std::to_wstring(imported) + L" 张到 AE 项目" +
-                (error.empty() ? L"" : L"；" + error));
+            gallery_status(L"已排队导入 " + std::to_wstring(queued) + L" 张" +
+                (queued < files.size() ? L"；待处理操作已满" : L""));
         }
         return 0;
     }
@@ -4675,7 +4526,7 @@ void toggle_pinned(const std::wstring& key) {
 }
 
 void save_settings() {
-    if(!g_state)return;
+    if(!g_state || g_state->profile_read_only)return;
     // 控件变更已在各自事务中保存/发布。关闭只补存最近使用等尚未落盘的模型，
     // 不从隐藏/未提交控件重新推断值，也不为同一模型再次FlushFileBuffers。
     persist_settings(g_state->settings);
@@ -6948,9 +6799,8 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpar
 #ifdef XFX_CONSOLE_TEST
         TestCpuPhase cpu_close("window-close");
 #endif
-        // An apply hides the palette and pumps messages. A close requested in that window
-        // must not destroy it underneath the running host call; the runner decides what
-        // happens next, and the close is re-requested afterwards if it was a real one.
+        // AE may dispatch a nested close while the hidden palette is still in use.
+        // The idle runner owns presentation until the outcome is known.
         if (g_state && g_state->applying_item) return 0;
         if(!save_and_restore()) {
             // 应用流程曾临时隐藏面板；保存失败也必须让错误和重试入口可见。
@@ -6961,6 +6811,7 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpar
         return 0;
     }
     case WM_DESTROY:
+        ++g_palette_epoch; // a new window must never inherit a pending click
         ++g_state->query_revision;
         KillTimer(hwnd, kRecentHoldTimer);
         g_state->held_digit = 0;
@@ -7143,10 +6994,7 @@ void show_console(bool visible = true) {
 #ifdef XFX_CONSOLE_TEST
         stages.next("open-settings-load");
 #endif
-    auto loaded_settings = xfx::SettingsStore::load(settings_path());
-    const bool aliases_changed = loaded_settings.custom_aliases != g_state->settings.custom_aliases;
-    g_state->settings = std::move(loaded_settings);
-    remember_loaded_settings();
+    const bool aliases_changed = reload_profile();
     if (g_state->catalog_initialized && aliases_changed) {
         // If rebuilding fails, leave the cache invalid so the next open can
         // recover instead of reusing an engine with stale alias data.
@@ -7265,6 +7113,7 @@ void show_console(bool visible = true) {
         RedrawWindow(g_state->window, nullptr, nullptr,
             RDW_ALLCHILDREN | RDW_UPDATENOW | RDW_NOERASE);
     }
+    if (g_state->profile_read_only) set_status(L"个人配置无法读取，暂不保存更改。原文件已保留");
 }
 
 void toggle_console() {
@@ -7526,8 +7375,7 @@ A_Err bridge_idle_hook(AEGP_GlobalRefcon, AEGP_IdleRefcon, A_long* max_sleep) {
         refresh_host_theme();
         ensure_hotkey_window();
         if (!g_first_idle_tick) g_first_idle_tick = GetTickCount64();
-        // Staged applies run here, on the AE main thread at a point where no modal
-        // loop can be active. This is the single place host work is performed.
+        // A fresh AE idle is necessary but does not prove that scripting is ready.
         const auto handoff_before=g_apply_handoff_generation;
         if (run_pending_apply_on_idle()) {
             return A_Err_NONE; // scope-exit requests another callback only if work remains
@@ -7596,17 +7444,21 @@ A_Err bridge_idle_hook(AEGP_GlobalRefcon, AEGP_IdleRefcon, A_long* max_sleep) {
 A_Err command_hook(AEGP_GlobalRefcon, AEGP_CommandRefcon, AEGP_Command command,
                    AEGP_HookPriority, A_Boolean, A_Boolean* handled) {
     if (command == g_command) {
-        ensure_hotkey_window();
-        show_console();
-        if (handled) *handled = TRUE;
+        if (!g_state || g_state->applying_item || g_state->modal_depth) return A_Err_NONE;
+        try {
+            ensure_hotkey_window();
+            show_console();
+            if (handled) *handled = TRUE;
+        } catch (...) { update_trace("command-unavailable", true); }
     }
     return A_Err_NONE;
 }
 
 A_Err update_menu_hook(AEGP_GlobalRefcon, AEGP_UpdateMenuRefcon, AEGP_WindowType) {
     try {
-        AEGP_SuiteHandler suites(g_basic);
-        suites.CommandSuite1()->AEGP_EnableCommand(g_command);
+        xfx::host::SuiteLease lease(g_basic, kAEGPCommandSuite);
+        const auto* commands = lease.get<AEGP_CommandSuite1>(kAEGPCommandSuiteVersion1);
+        if (g_state && commands && commands->AEGP_EnableCommand) commands->AEGP_EnableCommand(g_command);
     } catch (...) {
     }
     return A_Err_NONE;
@@ -7637,7 +7489,7 @@ A_Err death_hook(AEGP_GlobalRefcon, AEGP_DeathRefcon refcon) {
         if (state->gdiplus_token) Gdiplus::GdiplusShutdown(state->gdiplus_token);
         delete state;
     }
-    g_state = nullptr;
+    g_state = nullptr; g_basic = nullptr; g_command = 0; g_plugin_id = 0;
     shutdown_diagnostics();
     return A_Err_NONE;
 }
@@ -7648,46 +7500,53 @@ extern "C" DllExport AEGP_PluginInitFuncPrototype EntryPointFunc;
 
 A_Err EntryPointFunc(SPBasicSuite* pica_basicP, A_long, A_long,
                      AEGP_PluginID aegp_plugin_id, AEGP_GlobalRefcon* global_refconP) {
-    // Prove which build the host actually loaded. A stale plugin on disk and a broken
-    // fix are indistinguishable from the user's side; this line settles it.
-    {std::lock_guard lock(g_trace_lifecycle);g_trace_accepting=true;}
-    g_installed_effect_keys.clear();
-    g_basic = pica_basicP;
-    g_plugin_id = aegp_plugin_id;
+    if (!pica_basicP || !global_refconP || g_state) return A_Err_GENERIC;
+    *global_refconP = nullptr;
+    xfx::host::SuiteLease menu(pica_basicP, kAEGPCommandSuite), hooks(pica_basicP, kAEGPRegisterSuite);
+    const AEGP_CommandSuite1* commands = nullptr;
+    bool inserted = false;
     try {
+        commands = menu.get<AEGP_CommandSuite1>(kAEGPCommandSuiteVersion1);
+        const auto* reg = hooks.get<AEGP_RegisterSuite5>(kAEGPRegisterSuiteVersion5);
+        if (!commands || !reg || !commands->AEGP_GetUniqueCommand || !commands->AEGP_InsertMenuCommand ||
+            !commands->AEGP_RemoveMenuCommand || !commands->AEGP_EnableCommand || !reg->AEGP_RegisterDeathHook ||
+            !reg->AEGP_RegisterCommandHook || !reg->AEGP_RegisterUpdateMenuHook || !reg->AEGP_RegisterIdleHook)
+            return A_Err_GENERIC;
+        { std::lock_guard lock(g_trace_lifecycle); g_trace_accepting = true; }
+        g_basic = pica_basicP;
+        g_plugin_id = aegp_plugin_id;
         xfx::script_bridge().set_available(false);
-        AEGP_SuiteHandler suites(pica_basicP);
-        suites.CommandSuite1()->AEGP_GetUniqueCommand(&g_command);
-        const std::string menu_name = wide_to_ansi(L"效果控制台");
-        suites.CommandSuite1()->AEGP_InsertMenuCommand(
-            g_command, reinterpret_cast<const A_char*>(menu_name.c_str()),
-            AEGP_Menu_WINDOW, AEGP_MENU_INSERT_SORTED);
-
+        auto menu_name = wide_to_ansi(L"效果控制台");
+        if (menu_name.empty() || menu_name.find('?') != std::string::npos) menu_name = "Effect Console";
+        if (commands->AEGP_GetUniqueCommand(&g_command) || !g_command ||
+            commands->AEGP_InsertMenuCommand(g_command, menu_name.c_str(), AEGP_Menu_WINDOW, AEGP_MENU_INSERT_SORTED))
+            throw std::runtime_error("AE menu unavailable");
+        inserted = true;
         g_state = new PluginState();
         Gdiplus::GdiplusStartupInput startup;
-        Gdiplus::GdiplusStartup(&g_state->gdiplus_token, &startup, nullptr);
-        *global_refconP = reinterpret_cast<AEGP_GlobalRefcon>(g_state);
-
-        g_state->settings = xfx::SettingsStore::load(settings_path());
-        remember_loaded_settings();
+        if (Gdiplus::GdiplusStartup(&g_state->gdiplus_token, &startup, nullptr) != Gdiplus::Ok)
+            throw std::runtime_error("GDI+ unavailable");
+        reload_profile();
         refresh_host_theme(true);
-        const auto death_registration=suites.RegisterSuite5()->AEGP_RegisterDeathHook(
-            aegp_plugin_id,death_hook,reinterpret_cast<AEGP_DeathRefcon>(g_state));
-        if(death_registration!=A_Err_NONE)throw std::runtime_error("无法注册插件卸载清理，诊断worker未启动");
-        suites.RegisterSuite5()->AEGP_RegisterCommandHook(
-            aegp_plugin_id, AEGP_HP_BeforeAE, g_command, command_hook,
-            reinterpret_cast<AEGP_CommandRefcon>(g_state));
-        suites.RegisterSuite5()->AEGP_RegisterUpdateMenuHook(
-            aegp_plugin_id, update_menu_hook, reinterpret_cast<AEGP_UpdateMenuRefcon>(g_state));
-        const A_Err bridge_registration = suites.RegisterSuite5()->AEGP_RegisterIdleHook(
-            aegp_plugin_id, bridge_idle_hook, reinterpret_cast<AEGP_IdleRefcon>(g_state));
-        xfx::script_bridge().set_available(bridge_registration == A_Err_NONE);
-        update_trace(std::string("plugin-loaded version=")+kProductVersion,true);
+        // Non-owning callbacks use the guarded global, never a stale refcon.
+        // Transfer lifetime to the death hook only after the full path works.
+        if (reg->AEGP_RegisterCommandHook(aegp_plugin_id, AEGP_HP_BeforeAE, g_command, command_hook, nullptr) ||
+            reg->AEGP_RegisterUpdateMenuHook(aegp_plugin_id, update_menu_hook, nullptr) ||
+            reg->AEGP_RegisterIdleHook(aegp_plugin_id, bridge_idle_hook, nullptr) ||
+            reg->AEGP_RegisterDeathHook(aegp_plugin_id, death_hook, reinterpret_cast<AEGP_DeathRefcon>(g_state)))
+            throw std::runtime_error("AE callbacks unavailable");
     } catch (...) {
+        if (inserted) { try { commands->AEGP_RemoveMenuCommand(g_command); } catch (...) {} }
+        if (g_state && g_state->gdiplus_token) Gdiplus::GdiplusShutdown(g_state->gdiplus_token);
         delete g_state;
-        g_state = nullptr;
+        g_state = nullptr; g_basic = nullptr; g_command = 0; g_plugin_id = 0;
         shutdown_diagnostics();
         return A_Err_GENERIC;
     }
+    *global_refconP = reinterpret_cast<AEGP_GlobalRefcon>(g_state);
+    try {
+        xfx::script_bridge().set_available(true);
+        update_trace(std::string("plugin-loaded version=") + kProductVersion, true);
+    } catch (...) {}
     return A_Err_NONE;
 }

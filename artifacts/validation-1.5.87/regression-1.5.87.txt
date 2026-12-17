@@ -1,0 +1,258 @@
+效果控制台 1.5.87 | 2026-12-16 | Windows x64 | 本机隔离记录摘录
+未启动 After Effects；模拟数据和测试宿主，不代表真实安装环境或特定第三方效果。
+
+[模拟接口组合、损坏接口和配置]
+PASS missing startup method and four registration failures roll back; clean startup and unopened shutdown
+PASS native TSV loader and visible original labels for all 1401 actual AE effects
+PASS 144 typed SDK combinations (3 script x 2 item x 3 comp x 2 layer x 4 effect), balanced resources
+PASS missing callbacks, broken acquisition, probe errors, disposal and missing index fail safely
+PASS same position different layer cancelled; next verified legacy request dispatched exactly once
+PASS cyclic, missing, unreadable and oversized registries; same-label IDs and user name overrides
+PASS Unicode and missing profile roots, invalid configuration stays untouched, normal reopen recovers
+
+[隔离交互]
+case=apply-faults round=1
+PASS cleanup errors cannot hide a failed call or escape through a destructor
+PASS script boundary rejects missing callbacks, quiet failure, bad sizes, read and restore errors, balances unwind
+PASS selection acquisition, mid-read failure and release before validated effect dispatch
+PASS err=0 + Chinese refusal in error handle, delayed retry once, same layers reordered, nested idle blocked
+PASS repeat refusal, changed or unknown target, expiry and ambiguous or partial results never replay
+PASS close cancels prior palette, 30 fresh operations recover, no message boxes or leaked locks
+case=alt-digit-without-keyboard-state round=1
+PASS Alt+digit is not captured, even with an empty key state
+case=search-typing-feedback round=1
+PASS typing reports the hit count and explains an empty result
+case=slot-row-all-ways round=1
+PASS all four bind paths agree, persist and label correctly
+case=continuous-workflow round=1
+PASS moving, resizing and popup menus suspend work; a blinking caret does not
+PASS Esc cancels icon press before clearing search
+PASS lost icon release unfreezes list without executing
+PASS ready AE requests one tick per safety check
+PASS summon during host handoff never steals focus
+PASS successful apply selects previous query for replacement
+PASS committed filter returns focus to search
+PASS cycling from a closed filter permits immediate typing
+PASS settings uses a dedicated header
+PASS closing settings restores the caret
+PASS identical hits on edit do not repaint rows
+PASS IME composition postpones handoff without dropping work
+PASS script outage keeps the palette visible, no direct effect calls
+PASS partial script success is never replayed
+PASS unavailable scripting expires without executing or stranding the palette
+PASS an expired action never runs when scripting recovers
+PASS ordinary errors are not modal refusals
+PASS only a refusal before script execution can retry
+PASS timeout restores the palette without a last stale script call
+PASS next action has its own retry budget
+PASS shortcut stays pending until host result
+PASS shortcut returns actual host layer count
+PASS a delayed apply never summons the palette over a different application
+PASS unknown foreground during task switching is not permission to activate
+PASS explicit summon restores search after switching back
+PASS host failure reaches toolbar
+PASS partial apply preserves count and failure
+PASS full queue rejects new request without evicting accepted actions
+PASS toolbar works when the palette was closed and stays hidden
+case=search-navigation round=1
+PASS empty list height and scrolled selection after Back and Esc from Management
+PASS virtual rows, navigation, IME, Esc, scrolled slots, no hidden apply, rank and catalog invalidation
+case=tab-cycles-all-filters round=1
+PASS Tab reaches all five filters including 收藏 and 最近
+case=home-navigation round=1
+PASS home grid first cell and second row navigation
+PASS 250ms hold, dedup, 18 stable slots, arrows, clicks, cancel/focus loss, no binding/write/search/layout
+PASS 1-9 visible results, empty search/filter, IME, keypad, Ctrl+F, click, switch and autorepeat
+PASS blank action area selects only; visible star toggles on and off
+PASS type labels reserved for mixed searches
+case=drag-regression round=1
+PASS both-row binding, release-only commit, capture-loss continuity and cancellation
+case=digit-regression round=1
+PASS main-row slot digits, text input, legacy chord rejection, repeat, IME/modal/keypad
+case=slot-workflow round=1
+PASS both-row notes, replacement-only mode, Escape, persisted undo, stale-undo guard and real slot/IME/shortcut save-failure rollback
+case=strip-toggle round=1
+PASS the second strip turns on, fits the window and is saved
+case=keyboard-row-bind round=1
+PASS explicit keyboard binding preserves Shift symbols and ignores legacy modifiers
+case=slot-row-menu round=1
+PASS second strip context menu binds and clears a cell
+case=style-console round=1
+PASS home and settings: 360-520, 8 widths, dark/light, settings-only update, GitHub hit boxes
+PASS nine real style buttons preserve the home view, palette and both rows
+PASS two quick clicks, modal wait, retry, missing selection and binding guard
+case=update-button round=1
+PASS update button dark/light state, non-overlap and original home preservation
+case=update-settings round=1
+PASS persistent settings update entry across offline/current/new versions, widths and themes
+case=preferences round=1
+PASS preference navigation, cancelled edits and query restoration
+PASS legacy modifier spelling retained without restoring chords
+PASS cancel display choice without affecting bindings
+PASS same-hotkey import, legacy settings retention and failed hotkey rollback
+PASS tab order, busy update skip, one write, rollback and restored help
+case=shortcuts round=1
+PASS search digit switch, saved bindings and wheel immunity
+case=shortcut-choice-roundtrip round=1
+PASS all four independent switch combinations and saved slots
+case=settings-hints-visible round=1
+PASS compact tabs, contextual shortcut tips and fixed page bounds
+case=close-keeps-strip round=1
+PASS closing the palette never resets the second strip
+case=owned-combo round=1
+PASS owned popup checks: 84 themed cancel cycles, 42 original-value commits without native selection/settings writes, changed selection saves once, ordered end/close notifications and reentrant close; compositor/AE physical input not verified
+case=settings-bool-roundtrip round=1
+PASS every boolean setting survives a save and a reload
+case=filter-surface round=1
+PASS actual filter growth/shrink Effects/Favorites/Presets/Recent parent-background coverage and region (dark/light)
+case=hotpath-surfaces round=1
+PASS cached faces/partial paints, no scans, nested borrow; 20 real close/reopens reuse bounded memory surfaces with stable GDI count
+case=esc-clears-before-closing round=1
+PASS Escape clears the query before it closes the palette
+case=slot-row-alt-fires round=1
+PASS second strip ignores legacy chords but accepts clicks
+case=slot-row-click-bind round=1
+PASS clicking an empty second-strip cell binds, a filled one runs
+case=apply-keeps-palette-open round=1
+PASS a successful apply keeps the palette open
+case=recent-survives round=1
+PASS a used effect survives in the recent list across a restart
+case=idle-handoff round=1
+PASS distinct host-idle handoff, preserved job, no arbitrary message pump, no empty-work idle clamp
+case=apply-lifecycle round=1
+PASS effect apply hides before AE, has no loading flash, stays open on success and restores errors
+case=apply-script-shape round=1
+PASS apply scripts are silent, undo-wrapped and report a status
+case=ime-pending-restore round=1
+PASS pending IME restoration is retried on close and before applying an effect
+case=ime-retry round=1
+PASS rejected IME switch resets its outer session and succeeds on retry
+case=ime-target-restore round=1
+PASS already-target IME session still restores baseline after user changes mode
+case=first-apply-waits round=1
+PASS the first apply waits out AE's dialog and runs afterwards, no popup
+case=modal-blocks-before-call round=1
+PASS a modal host blocks the apply before any script call
+case=no-forced-run round=1
+PASS expired request never runs, even on dialog dismissal
+case=modal-text round=1
+PASS the real zh-CN modal refusal text is detected and normal errors are not
+case=apply-compatibility round=1
+PASS effect waits for the host and applies once via checked matchName and selected IDs
+case=first-apply-no-error round=1
+PASS the first apply waits instead of raising an error dialog
+
+[8 组离线模块]
+ok scripts/run-ui-theme-tests.ps1
+PASS three theme choices round trip and explicit mode wins over legacy flags
+PASS legacy hidden records are ignored while Unicode preset overrides persist
+PASS reads legacy system ACP configuration
+ok scripts/run-settings-tests.ps1
+PASS layer style reports partial and restores original selection {"lockedLayer":2}
+PASS layer style reports partial and restores original selection {"nonAVLayer":2}
+PASS layer style reports partial and restores original selection {"noStyleGroup":2}
+PASS layer style reports partial and restores original selection {"styleCommandError":2}
+PASS layer style reports partial and restores original selection {"parentDisabled":2}
+PASS use only selected property owners in the same comp, deduplicated
+PASS an unchanged set remains valid after reordering and a slow handoff
+PASS effect never redirects an ambiguous legacy target {"version":"22.0"}
+PASS effect never redirects an ambiguous legacy target {"version":"unknown"}
+PASS effect never redirects an ambiguous legacy target {"selection":[true,true,false]}
+PASS effect never redirects an ambiguous legacy target {"selection":[true,false,false]}
+PASS effect never redirects an ambiguous legacy target {"selection":[false,false,false]}
+PASS effect never redirects an ambiguous legacy target {"compId":43}
+PASS effect never redirects an ambiguous legacy target {"mixedLayerId":true}
+PASS effect never redirects an ambiguous legacy target {"noLayerId":false,"swapLayer":true}
+PASS effect never redirects an ambiguous legacy target {"foreignOwner":true,"selection":[true,true,false]}
+PASS preset never redirects an ambiguous legacy target {"version":"22.0"}
+PASS preset never redirects an ambiguous legacy target {"version":"unknown"}
+PASS preset never redirects an ambiguous legacy target {"selection":[true,true,false]}
+PASS preset never redirects an ambiguous legacy target {"selection":[true,false,false]}
+PASS preset never redirects an ambiguous legacy target {"selection":[false,false,false]}
+PASS preset never redirects an ambiguous legacy target {"compId":43}
+PASS preset never redirects an ambiguous legacy target {"mixedLayerId":true}
+PASS preset never redirects an ambiguous legacy target {"noLayerId":false,"swapLayer":true}
+PASS preset never redirects an ambiguous legacy target {"foreignOwner":true,"selection":[true,true,false]}
+PASS style never redirects an ambiguous legacy target {"version":"22.0"}
+PASS style never redirects an ambiguous legacy target {"version":"unknown"}
+PASS style never redirects an ambiguous legacy target {"selection":[true,true,false]}
+PASS style never redirects an ambiguous legacy target {"selection":[true,false,false]}
+PASS style never redirects an ambiguous legacy target {"selection":[false,false,false]}
+PASS style never redirects an ambiguous legacy target {"compId":43}
+PASS style never redirects an ambiguous legacy target {"mixedLayerId":true}
+PASS style never redirects an ambiguous legacy target {"noLayerId":false,"swapLayer":true}
+PASS style never redirects an ambiguous legacy target {"foreignOwner":true,"selection":[true,true,false]}
+PASS legacy style cannot recover an empty selection or use properties as position proof
+PASS ambiguous menu result stops after one command and restores original selection {"styleCommandNoop":true}
+PASS ambiguous menu result stops after one command and restores original selection {"styleCommandError":1}
+PASS effect rejects hidden legacy registration before mutation or undo
+PASS identical visible metadata is a harmless duplicate
+PASS effect reports partial count and sanitizes host error protocol delimiters
+PASS preset failure reports partial count and restores original selection
+AE script VM tests passed: 161
+ok scripts/run-ae-script-tests.ps1
+PASS real CC matchNames and legacy identities on a Chinese host
+PASS strict imports reject empty/foreign/duplicate/invalid input; accept empty/matching legacy chords and preserve slots
+ok scripts/run-native-core-tests.ps1
+24/24 update client groups passed (offline fixtures only)
+ok scripts/run-update-client-tests.ps1
+ok scripts/run-console-icon-tests.ps1
+ok scripts/run-extendscript-bridge-tests.ps1
+ok scripts/run-diagnostic-log-tests.ps1
+
+[后台性能：终端读数，毫秒。每种 60 次；列表写入次数 p95 均为 1]
+场景	编辑中位	编辑p95	绘制中位	绘制p95
+较宽的搜索	0.7286	1.1551	2.2301	3.4724
+继续收窄	0.8077	1.6426	2.4579	3.4562
+混合输入	1.7515	4.981	3.8079	9.0261
+1 万预设	0.6231	0.96	1.5584	2.4631
+
+[安装器模拟、打包和依赖]
+PASS exact AE executable names, console hosts and case handling
+PASS running AE blocks installation without closing it or changing targets
+PASS native fresh install
+PASS exclusive stage and backup, unprefixed stage length=262
+PASS long install, upgrade, locked rollback, uninstall, preserved personal data, target length=366
+PASS native upgrade preserves legacy dictionary and bridge
+PASS native rollback after locked dictionary
+PASS native panel failure rolls back all native files
+PASS native missing panel payload changes no target files
+PASS native directory setup failure cleans newly created Scripts directories
+PASS native rejects non-AE directory
+PASS native multiple targets and CLI parsing
+PASS native rollback spans all selected versions
+PASS uninstall exact allowlist, both toolbar names, preserved data, multi-target rollback, repeat and CLI
+PASS interactive update wait cannot become silent installation or uninstall
+PASS update handoff waits, cancels and separately confirms without touching AE
+PASS embedded AEX has no absolute CodeView symbol path
+PASS actual EXE resource 101: XFXNativeConsole.aex SHA256 matches
+PASS actual EXE resource 102: XFXNativeConsole.aliases.tsv SHA256 matches
+PASS actual EXE resource 103: XFXNativeConsole.THIRD-PARTY-NOTICES.txt SHA256 matches
+PASS actual EXE resource 104: XFX 中文控制台.jsx SHA256 matches
+installer/XFXNativeConsole.aex x64 - WINHTTP.dll bcrypt.dll IMM32.dll UxTheme.dll gdiplus.dll COMDLG32.dll COMCTL32.dll ole32.dll KERNEL32.dll USER32.dll GDI32.dll ADVAPI32.dll SHELL32.dll dwmapi.dll DWrite.dll
+installer/XFXNativeConsoleInstaller.exe x64 - USER32.dll ADVAPI32.dll SHELL32.dll KERNEL32.dll
+installer/EffectConsoleUninstaller.exe x64 - USER32.dll ADVAPI32.dll SHELL32.dll KERNEL32.dll
+native/build/diagnostics/EffectConsole-Diagnostics.exe x64 - wevtapi.dll SHELL32.dll USER32.dll ole32.dll KERNEL32.dll
+PASS exported EntryPointFunc
+NotSigned
+
+[静默入口单独回归：测试清单使用 asInvoker，仅写入隔离目录；终端结果摘要]
+1. 检测到模拟运行进程后安装和卸载均拒绝，模拟进程仍在，日志说明先保存并退出。
+2. 中文路径的首次安装、升级、卸载、重复卸载均正确；四文件哈希匹配。用户词库和第三方插件保留。
+3. 卸载拒绝目录联接，联接指向的外部测试文件未变。
+
+[最终安装包与源码校验]
+Verified AEX/PDB pair: 5982cf5e-c82d-4ef1-ad4c-6a822ce62918 26
+PASS embedded AEX has no absolute CodeView symbol path
+PASS actual EXE resource 101: XFXNativeConsole.aex SHA256 matches
+PASS actual EXE resource 102: XFXNativeConsole.aliases.tsv SHA256 matches
+PASS actual EXE resource 103: XFXNativeConsole.THIRD-PARTY-NOTICES.txt SHA256 matches
+PASS actual EXE resource 104: XFX 中文控制台.jsx SHA256 matches
+PASS diagnostic allowlist
+Checked zip and source hashes: 238
+4814923A1AB822551EED48E9CEE45D5122B406B426F0271861B1C78E4DD2B019  artifacts/1.5.87/EffectConsoleInstaller-1.5.87.exe
+640DCA492764F2DAF044D7A4BCB580530C692ADFD807621BE15F5E69B0A1F560  artifacts/1.5.87/EffectConsoleUninstaller-1.5.87.exe
+659F4B26C7DA9D17AE2640CDEDCD71EEF85B1620B98C2445CCF278A207337D23  artifacts/1.5.87/EffectConsole-1.5.87-source.zip
+6E781C55BB747979C9DAD92337065B13BF5AEF51463506254DC908954C6860E4  artifacts/1.5.87/EffectConsole-Diagnostics.exe
+0D4872282906E268141A970E10A2C8206EE20CC9F5525997E41267687B47A8B1  artifacts/validation-1.5.87/XFXNativeConsole.aex
+F651309C6FB163701731788282E5372D2DCB6F164FEF809606A4F7A93C43B159  artifacts/validation-1.5.87/XFXNativeConsole.pdb

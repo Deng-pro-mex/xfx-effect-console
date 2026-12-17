@@ -48,10 +48,27 @@ std::wstring install_suffix() {
                time.wHour, time.wMinute, time.wSecond, time.wMilliseconds, GetCurrentProcessId(), GetTickCount64());
     return text;
 }
+// The payload may fit MAX_PATH while its stage, backup or uninstall name does not.
+// Normalize before opting into extended paths; never require a registry policy change.
+fs::path installer_io_path(const fs::path& path, size_t reserve = 0) {
+    if (path.native().size() + reserve < MAX_PATH - 12) return path;
+    auto full = fs::absolute(path).lexically_normal().make_preferred().wstring();
+    if (full.rfind(LR"(\\?\)", 0) == 0 || full.rfind(LR"(\\.\)", 0) == 0) return full;
+    if (full.rfind(LR"(\\)", 0) == 0) return LR"(\\?\UNC\)" + full.substr(2);
+    return LR"(\\?\)" + full;
+}
+// Unlike filesystem::rename, do not replace a pre-existing backup or a racing file.
+void move_install_file(const fs::path& from, const fs::path& to) {
+    if (!MoveFileW(from.c_str(), to.c_str())) {
+        const auto code = GetLastError();
+        throw std::runtime_error("无法移动安装文件（Windows " + std::to_string(code) + "）：" + from.u8string() + " -> " + to.u8string());
+    }
+}
 bool valid_after_effects_root(const fs::path& root) {
     std::error_code error;
-    const bool executable = fs::is_regular_file(root / L"AfterFX.exe", error) || fs::is_regular_file(root / L"AfterFXBeta.exe", error);
-    return executable && fs::is_directory(root / L"Plug-ins", error);
+    const bool executable = fs::is_regular_file(installer_io_path(root / L"AfterFX.exe"), error) ||
+        fs::is_regular_file(installer_io_path(root / L"AfterFXBeta.exe"), error);
+    return executable && fs::is_directory(installer_io_path(root / L"Plug-ins"), error);
 }
 bool is_after_effects_process_name(const std::wstring& name) {
     return _wcsicmp(name.c_str(), L"AfterFX.exe") == 0 || _wcsicmp(name.c_str(), L"AfterFX.com") == 0 ||
@@ -95,7 +112,7 @@ void add_candidate(std::vector<fs::path>& roots, fs::path candidate) {
     if (_wcsicmp(candidate.filename().c_str(), L"Plug-ins") == 0) candidate = candidate.parent_path();
     if (!valid_after_effects_root(candidate)) candidate /= L"Support Files";
     if (!valid_after_effects_root(candidate)) return;
-    candidate = fs::weakly_canonical(candidate);
+    candidate = fs::weakly_canonical(installer_io_path(candidate));
     if (std::none_of(roots.begin(), roots.end(), [&](const fs::path& root) { return _wcsicmp(root.c_str(), candidate.c_str()) == 0; }))
         roots.push_back(candidate);
 }
@@ -160,14 +177,24 @@ std::vector<char> read_resource(WORD id) {
 }
 struct file_change {
     fs::path target, stage, backup;
-    bool old_moved = false, new_moved = false;
+    bool old_moved = false, new_moved = false, stage_owned = false;
 };
-void write_stage(const fs::path& path, const std::vector<char>& bytes) {
-    std::ofstream stream(path, std::ios::binary | std::ios::trunc);
-    if (!stream) throw std::runtime_error("无法写入安装临时文件：" + path.u8string());
-    stream.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
-    stream.close();
-    if (!stream) throw std::runtime_error("写入安装临时文件失败：" + path.u8string());
+file_change plan_change(const fs::path& target, const std::wstring& suffix) {
+    return {installer_io_path(target), installer_io_path(target.wstring() + L".stage-" + suffix),
+        installer_io_path(target.wstring() + L".backup-" + suffix)};
+}
+void write_stage(file_change& change, const std::vector<char>& bytes) {
+    // The installer must never truncate or clean up another transaction's stage.
+    const HANDLE file = CreateFileW(change.stage.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        const auto code = GetLastError();
+        throw std::runtime_error("无法新建安装临时文件（Windows " + std::to_string(code) + "）：" + change.stage.u8string());
+    }
+    change.stage_owned = true;
+    DWORD written = 0;
+    const bool ok = bytes.size() <= MAXDWORD && WriteFile(file, bytes.data(), static_cast<DWORD>(bytes.size()), &written, nullptr)
+        && written == bytes.size();
+    if (!CloseHandle(file) || !ok) throw std::runtime_error("写入安装临时文件失败：" + change.stage.u8string());
 }
 // One transaction spans all selected versions; all payloads are staged before any installed file moves.
 void install_files(const std::vector<fs::path>& roots, const install_payload& payload) {
@@ -185,34 +212,35 @@ void install_files(const std::vector<fs::path>& roots, const install_payload& pa
     for (const auto& root : roots) {
         for (const wchar_t* name : {L"XFXNativeConsole.aex", L"XFXNativeConsole.aliases.default.tsv"}) {
             const fs::path target = root / L"Plug-ins" / name;
-            changes.push_back({target, target.wstring() + L".stage-" + suffix, target.wstring() + L".backup-" + suffix});
+            changes.push_back(plan_change(target, suffix));
         }
         if (!payload.notices.empty()) {
             const fs::path target = root / L"Plug-ins" / L"XFXNativeConsole.THIRD-PARTY-NOTICES.txt";
-            changes.push_back({target, target.wstring() + L".stage-" + suffix, target.wstring() + L".backup-" + suffix});
+            changes.push_back(plan_change(target, suffix));
         }
         const fs::path scripts = root / L"Scripts" / L"ScriptUI Panels";
         const fs::path panel = scripts / L"效果控制台.jsx";
-        changes.push_back({panel, panel.wstring() + L".stage-" + suffix, panel.wstring() + L".backup-" + suffix});
-        if (fs::is_directory(scripts)) {
-            for (const auto& entry : fs::directory_iterator(scripts)) {
+        changes.push_back(plan_change(panel, suffix));
+        if (fs::is_directory(installer_io_path(scripts))) {
+            for (const auto& entry : fs::directory_iterator(installer_io_path(scripts))) {
                 const std::wstring name = entry.path().filename().wstring();
                 if (entry.is_regular_file() && (name == L"XFXEnhancerBridge.jsx" || name == L"XFXEnhancerBridge.jsxbin"))
-                    changes.push_back({entry.path(), {}, entry.path().wstring() + L".disabled-" + suffix});
+                    changes.push_back({installer_io_path(entry.path()), {}, installer_io_path(entry.path().wstring() + L".disabled-" + suffix)});
                 else if (entry.is_regular_file() && name == L"XFX 中文控制台.jsx")
-                    changes.push_back({entry.path(), {}, entry.path().wstring() + L".backup-" + suffix});
+                    changes.push_back({installer_io_path(entry.path()), {}, installer_io_path(entry.path().wstring() + L".backup-" + suffix)});
             }
         }
     }
     try {
         for (const auto& root : roots) {
             for (const auto& directory : {root / L"Scripts", root / L"Scripts" / L"ScriptUI Panels"}) {
-                if (fs::create_directory(directory)) created_directories.push_back(directory);
+                const auto io = installer_io_path(directory);
+                if (fs::create_directory(io)) created_directories.push_back(io);
             }
         }
-        for (const auto& change : changes) {
+        for (auto& change : changes) {
             if (!change.stage.empty())
-                write_stage(change.stage, change.target.extension() == L".aex" ? payload.plugin :
+                write_stage(change, change.target.extension() == L".aex" ? payload.plugin :
                     (change.target.extension() == L".txt" ? payload.notices :
                         (change.target.extension() == L".jsx" ? payload.panel : payload.aliases)));
         }
@@ -220,11 +248,12 @@ void install_files(const std::vector<fs::path>& roots, const install_payload& pa
             require_after_effects_closed();
             if (fs::exists(change.target)) {
                 if (!fs::is_regular_file(change.target)) throw std::runtime_error("安装目标被同名目录占用：" + change.target.u8string());
-                fs::rename(change.target, change.backup);
+                move_install_file(change.target, change.backup);
                 change.old_moved = true;
             }
             if (!change.stage.empty()) {
-                fs::rename(change.stage, change.target);
+                move_install_file(change.stage, change.target);
+                change.stage_owned = false;
                 change.new_moved = true;
             }
         }
@@ -234,8 +263,8 @@ void install_files(const std::vector<fs::path>& roots, const install_payload& pa
         for (auto it = changes.rbegin(); it != changes.rend(); ++it) {
             try {
                 if (it->new_moved) fs::remove(it->target);
-                if (it->old_moved) fs::rename(it->backup, it->target);
-                if (!it->stage.empty() && fs::exists(it->stage)) fs::remove(it->stage);
+                if (it->old_moved) move_install_file(it->backup, it->target);
+                if (it->stage_owned) fs::remove(it->stage);
             } catch (const std::exception& error) { rollback_errors += "\n" + std::string(error.what()); }
         }
         for (auto it = created_directories.rbegin(); it != created_directories.rend(); ++it) {
@@ -247,10 +276,20 @@ void install_files(const std::vector<fs::path>& roots, const install_payload& pa
 }
 // Reject links/junctions at every existing ancestor before removing any known file.
 void reject_reparse_path(const fs::path& path) {
-    fs::path current;
-    for (const auto& part : fs::absolute(path).lexically_normal()) {
+    // MSVC iterates the extended prefix as a component. Walk real ancestors
+    // only, restoring the prefix for I/O rather than querying it as a directory.
+    const auto full = fs::absolute(path).lexically_normal().make_preferred().wstring();
+    const bool extended = full.rfind(LR"(\\?\)", 0) == 0;
+    fs::path normal = full;
+    if (extended) {
+        if (_wcsnicmp(full.c_str(), LR"(\\?\UNC\)", 8) == 0) normal = LR"(\\)" + full.substr(8);
+        else if (full.size() >= 7 && full[5] == L':' && full[6] == L'\\') normal = full.substr(4);
+        else throw std::runtime_error("请使用盘符或共享目录指定 AE 安装位置。");
+    }
+    fs::path current = normal.root_path();
+    for (const auto& part : normal.relative_path()) {
         current /= part;
-        const DWORD attributes = GetFileAttributesW(current.c_str());
+        const DWORD attributes = GetFileAttributesW(installer_io_path(current, extended ? MAX_PATH : 0).c_str());
         if (attributes == INVALID_FILE_ATTRIBUTES) {
             const DWORD error = GetLastError();
             if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) continue;
@@ -271,25 +310,26 @@ size_t uninstall_files(const std::vector<fs::path>& roots) {
         for (const auto& relative : {fs::path(L"Plug-ins/XFXNativeConsole.aex"), fs::path(L"Plug-ins/XFXNativeConsole.aliases.default.tsv"),
             fs::path(L"Plug-ins/XFXNativeConsole.THIRD-PARTY-NOTICES.txt"), fs::path(L"Scripts/ScriptUI Panels/效果控制台.jsx"),
             fs::path(L"Scripts/ScriptUI Panels/XFX 中文控制台.jsx")}) {
-            const auto target = fs::absolute(root / relative).lexically_normal();
-            reject_reparse_path(target);
+            const auto raw = fs::absolute(root / relative).lexically_normal();
+            reject_reparse_path(raw);
+            const auto target = installer_io_path(raw);
             if (!fs::exists(target)) continue;
             if (!fs::is_regular_file(target) || (GetFileAttributesW(target.c_str()) & FILE_ATTRIBUTE_READONLY))
                 throw std::runtime_error("卸载文件被目录占用或只读，请检查：" + target.u8string());
             if (std::any_of(files.begin(), files.end(), [&](const removal& f) { return _wcsicmp(f.target.c_str(), target.c_str()) == 0; })) continue;
-            files.push_back({target, target.wstring() + L".uninstalled-" + suffix});
+            files.push_back({target, installer_io_path(raw.wstring() + L".uninstalled-" + suffix)});
         }
     }
     try {
         for (auto& file : files) {
             require_after_effects_closed();
-            fs::rename(file.target, file.stage);
+            move_install_file(file.target, file.stage);
             file.moved = true;
         }
     } catch (const std::exception& error) {
         std::string failure = error.what();
         for (auto i = files.rbegin(); i != files.rend(); ++i) {
-            if (i->moved) { try { fs::rename(i->stage, i->target); } catch (const std::exception& e) { failure += "\n恢复失败：" + std::string(e.what()); } }
+            if (i->moved) { try { move_install_file(i->stage, i->target); } catch (const std::exception& e) { failure += "\n恢复失败：" + std::string(e.what()); } }
         }
         throw std::runtime_error(failure + "\n卸载未完成，已尝试恢复全部原文件。");
     }
@@ -308,8 +348,9 @@ fs::path default_log_path() {
     return fs::temp_directory_path() / L"XFXNativeConsole-install.log";
 }
 void append_install_log(const fs::path& path, const std::wstring& message) {
-    if (!path.parent_path().empty()) fs::create_directories(path.parent_path());
-    std::ofstream stream(path, std::ios::binary | std::ios::app);
+    const auto io = installer_io_path(path);
+    if (!io.parent_path().empty()) fs::create_directories(io.parent_path());
+    std::ofstream stream(io, std::ios::binary | std::ios::app);
     if (!stream) throw std::runtime_error("无法写入安装日志：" + path.u8string());
     stream << utf8_text(install_suffix() + L" " + message) << "\r\n";
     stream.close();
@@ -361,7 +402,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         options = parse_options(arguments);
         if (!options.log.empty()) log = fs::absolute(options.log);
         if (options.help) {
-            const wchar_t* help = L"效果控制台 1.5.85 安装 / 卸载工具\n\n--target <AE Support Files 目录>  指定目标\n--uninstall  卸载本插件，保留个人设置与备份\n--silent  不弹提示框\n--list  只列出目标，不修改文件\n--log <文件路径>  指定 UTF-8 日志\n\nAE 正在运行时会停止并提示先保存工程、自行退出后重试。程序不会关闭 AE。\n独立卸载器默认执行卸载。未指定目标时处理全部检测到的有效目录。\n需要管理员权限。退出码：0 成功，1 未完成。";
+            const wchar_t* help = L"效果控制台 1.5.87 安装 / 卸载工具\n\n--target <AE Support Files 目录>  指定目标\n--uninstall  卸载本插件，保留个人设置与备份\n--silent  不弹提示框\n--list  只列出目标，不修改文件\n--log <文件路径>  指定 UTF-8 日志\n\nAE 正在运行时会停止并提示先保存工程、自行退出后重试。程序不会关闭 AE。\n独立卸载器默认执行卸载。未指定目标时处理全部检测到的有效目录。\n需要管理员权限。退出码：0 成功，1 未完成。";
             std::wcout << help << std::endl;
             if (!options.silent) MessageBoxW(nullptr, help, L"效果控制台", MB_OK | MB_ICONINFORMATION);
             return 0;
